@@ -295,7 +295,8 @@ chaque requête pour chaque table utilisée. Elle peut être partagée entre les
 de l'application (au même endroit que `ConnectionManager::setConfig()`) :
 
 ```php
-// $ttl : durée de vie en secondes (0 = sans expiration) ; $prefix : distingue les applications partageant APCu.
+// $ttl : durée de vie en secondes (0 = sans expiration, à éviter avec un préfixe versionné) ; $prefix : distingue les applications
+// partageant APCu et invalide le cache au déploiement (voir « Invalidation au déploiement » ci-dessous).
 Manager::enableColumnCache(ttl: 300, prefix: 'mon_application'); // retourne false si APCu est indisponible
 ```
 
@@ -303,12 +304,68 @@ Manager::enableColumnCache(ttl: 300, prefix: 'mon_application'); // retourne fal
 - Si APCu est absent ou désactivé (`apcu_enabled()` faux, cas par défaut en CLI où `apc.enable_cli=0`),
   `enableColumnCache()` retourne `false` et rien ne change.
 - Clé : préfixe + hôte + base (configurés pour la connexion) + table. Une table absente (aucune colonne) n'est pas mémorisée.
+  Le préfixe ne doit pas contenir le caractère `|`. La clé ne contient pas l'utilisateur : deux profils de connexion qui
+  partagent hôte et base partagent la même entrée.
 - Le cache vit dans la mémoire partagée du processus maître PHP (php-fpm ou SAPI web) : il est partagé par toutes les
   applications de ce maître et n'est vidé que par un redémarrage complet du service PHP (ne pas compter sur un simple
   *reload*).
-- Après un changement de schéma : redémarrer le service PHP, appeler `Manager::clearColumnCache()` **depuis le SAPI web**
-  (la mémoire APCu de la CLI est distincte), ou attendre l'expiration du TTL.
+- Après un changement de schéma : changer le préfixe (recommandé, voir « Invalidation au déploiement » ci-dessous), redémarrer
+  complètement le service PHP (ne pas compter sur un simple *reload*), appeler `Manager::clearColumnCache()` **depuis le SAPI
+  web** (la mémoire APCu de la CLI est distincte ; il ne vide que le préfixe configuré et que le serveur qui l'exécute), ou
+  attendre l'expiration du TTL.
 - `Manager::disableColumnCache()` désactive le cache, `Manager::isColumnCacheEnabled()` indique s'il est actif.
+
+#### Invalidation au déploiement
+Le paquet ne détecte pas qu'un schéma a changé : tant qu'une entrée APCu existe, elle est servie telle quelle. Effets d'un
+cache périmé après une migration :
+
+- colonne **ajoutée** : ignorée sans erreur par les lectures par défaut (`SELECT` sans liste de champs) et par les écritures ;
+  si un modèle déclare un `#[Field]` sur cette colonne, le `new` du Manager lève l'exception « Le champ … n'existe pas dans
+  la table … » ;
+- colonne **supprimée ou renommée** : erreurs SQL « Unknown column » pour tout le trafic qui lit l'entrée périmée ;
+- type, longueur, nullabilité ou valeur par défaut **modifiés** : aucune erreur, mais des types de bind ou des contrôles
+  obsolètes.
+
+Recette recommandée : passer à `enableColumnCache()` un **préfixe unique par déploiement** (identifiant de build ou de
+déploiement, par exemple un SHA ou un horodatage ; pas un simple numéro de version qu'un correctif de schéma ne ferait pas
+changer). Toutes les clés changent alors : aucune purge n'est à lancer, y compris depuis un script de déploiement en CLI, et
+les entrées des déploiements précédents expirent avec le TTL.
+
+```php
+Manager::enableColumnCache(ttl: 300, prefix: 'mon_application-' . $deploymentId);
+```
+
+Règles de livraison :
+
+- Le préfixe doit être lu sans coût à chaque requête (variable d'environnement ou paramètre généré au déploiement), jamais
+  calculé ni lu sur disque à chaque requête.
+- Il doit changer **après la fin des migrations** : générer la nouvelle valeur dans l'étape de purge des caches, exécutée après
+  les scripts de migration, puis basculer le trafic. Si le préfixe change avant la fin d'une migration, les colonnes lues avant
+  celle-ci restent en cache sous le nouveau préfixe jusqu'à l'expiration du TTL (300 s par défaut) ; symptôme typique :
+  l'exception « Le champ … n'existe pas dans la table … ». Si la base est lue sur un réplica, attendre la fin de la
+  réplication avant de changer le préfixe.
+- Une migration jouée en dehors d'un déploiement (script manuel, correctif) ne change pas le préfixe : changer le préfixe, ou
+  attendre l'expiration du TTL.
+- Les migrations doivent rester **compatibles avec la version précédente du code** (expand/contract) : l'ancien code sert encore
+  du trafic pendant la bascule. Ajouter une colonne dans le déploiement N ; ne supprimer, renommer ou changer le type d'une
+  colonne que dans le déploiement N+1, quand plus aucun processus du déploiement N ne sert de trafic.
+- Retour arrière du code : ne pas compter sur les entrées de l'ancien préfixe (elles peuvent décrire un schéma antérieur à une
+  migration déjà appliquée) ; utiliser un nouveau préfixe.
+- Changement de serveur ou de moteur derrière un même hôte (par exemple MariaDB vers MySQL ou Aurora) : changer le préfixe.
+- Le TTL est un filet de sécurité, pas le mécanisme d'invalidation. Ne pas utiliser `ttl: 0` avec un préfixe qui change à chaque
+  déploiement : les entrées des anciens préfixes ne seraient jamais libérées.
+- APCu est local à chaque serveur ou pool PHP : `Manager::clearColumnCache()` n'agit que sur celui qui l'exécute et que sur le
+  préfixe configuré. Sur plusieurs serveurs, seul le changement de préfixe est fiable.
+- Les processus CLI de longue durée (démons, workers) ne bénéficient pas d'APCu (`apc.enable_cli=0` par défaut) et gardent la
+  liste des colonnes de leur processus : les redémarrer après une migration, ou appeler `Manager::clearMetadataCache()`. Dans un
+  script de migration, appeler `Manager::clearMetadataCache()` après un `ALTER TABLE` pour que la nouvelle colonne soit vue par
+  le même processus.
+
+Mémoire : une entrée contient les lignes `information_schema` d'une table (de l'ordre de quelques centaines d'octets par colonne,
+soit plusieurs Ko à quelques dizaines de Ko pour une table large). `apc.shm_size` (32 Mo par défaut, partagé avec les autres
+usages d'APCu du même service PHP) doit être dimensionné en conséquence ; sa modification demande un redémarrage complet du
+service. Si APCu est plein, la lecture retombe sur `information_schema` sans erreur ; surveiller les expulsions avec
+`apcu_sma_info()` et `apcu_cache_info()`.
 
 ## QueryBuilder
 

@@ -5,7 +5,7 @@ Tous les changements notables de ce projet seront documentés dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec/v2.0.0.html).
 
-## [3.3.0] - 2026-10-03
+## [3.3.0] - 2026-11-25
 
 ### 🚀 Ajouté
 
@@ -40,6 +40,12 @@ et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec
 - Repli silencieux : si APCu est absent ou désactivé (`apcu_enabled()` faux, cas par défaut en CLI),
   `enableColumnCache()` retourne `false` et le cache reste désactivé.
 - `DbConnect` expose deux accesseurs en lecture : `host()` et `database()`.
+- **Invalidation au déploiement** : le paquet ne détecte pas un changement de schéma. Passer à `enableColumnCache()` un
+  **préfixe unique par déploiement** (identifiant de build ou de déploiement, pas un simple numéro de version), lu sans coût à
+  chaque requête et qui change **après** la fin des migrations : les clés changent, aucune purge n'est à lancer (y compris depuis
+  un script de déploiement en CLI) et les anciennes entrées expirent avec le TTL. Ne pas combiner `ttl: 0` avec un préfixe qui
+  change à chaque déploiement.
+- Le préfixe ne doit pas contenir le caractère `|` ; la clé ne contient pas l'utilisateur de la connexion.
 
 ### 📋 Note de mise à jour
 
@@ -52,9 +58,18 @@ et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec
   qu'au premier `new` du Manager dans le processus.
 - Cache APCu : il vit dans la mémoire partagée du processus maître PHP (php-fpm ou SAPI web) et est
   partagé par toutes les applications de ce maître (d'où le préfixe et la clé hôte + base + table). Après
-  un changement de schéma : redémarrage complet du service PHP (un simple *reload* ne garantit pas la
-  purge), `Manager::clearColumnCache()` exécuté **dans le SAPI web** (en CLI, la mémoire APCu est
-  distincte), ou attente du TTL.
+  un changement de schéma : changement de préfixe (recommandé, voir « Invalidation au déploiement »),
+  redémarrage complet du service PHP (ne pas compter sur un simple *reload*), `Manager::clearColumnCache()`
+  exécuté **dans le SAPI web** (en CLI, la mémoire APCu est distincte ; il ne vide que le préfixe configuré
+  et que le serveur qui l'exécute), ou attente du TTL.
+- Livraison : les migrations doivent être compatibles avec la version précédente du code (ajouter une colonne
+  dans un déploiement, ne la supprimer, la renommer ou en changer le type que dans le suivant) et se terminer
+  **avant** le changement de préfixe. Un cache périmé n'est pas toujours visible : une colonne ajoutée est
+  ignorée sans erreur par les lectures et écritures par défaut (exception seulement si un modèle la déclare
+  avec `#[Field]`), une colonne supprimée ou renommée provoque des erreurs SQL, un type modifié des binds ou
+  des contrôles obsolètes.
+- Les processus CLI de longue durée (démons, workers) ne bénéficient pas du cache APCu (`apc.enable_cli=0` par
+  défaut) et gardent la liste des colonnes de leur processus : les redémarrer après une migration.
 
 #### composer.json
 

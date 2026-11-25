@@ -127,8 +127,10 @@
          * Désactivé par défaut. Sans APCu (extension absente ou apcu_enabled() faux, cas habituel en CLI), le cache reste
          * désactivé et la méthode retourne false : le comportement est alors celui sans cache.
          *
-         * @param int $ttl Durée de vie des entrées en secondes (0 = sans expiration, purge par clearColumnCache()).
-         * @param string $prefix Préfixe des clés, pour distinguer plusieurs applications partageant le même APCu.
+         * @param int $ttl Durée de vie des entrées en secondes (0 = sans expiration, purge par clearColumnCache() ; à éviter avec un
+         * préfixe qui change à chaque déploiement : les entrées des anciens préfixes ne seraient jamais libérées).
+         * @param string $prefix Préfixe des clés, pour distinguer plusieurs applications partageant le même APCu et pour invalider le
+         * cache au déploiement : le faire changer à chaque déploiement, après les migrations (voir README). Sans le caractère « | ».
          *
          * @return bool true si le cache est actif.
          */

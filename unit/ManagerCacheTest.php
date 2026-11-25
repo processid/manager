@@ -6,6 +6,7 @@
     require_once __DIR__ . '/TestUnit.php';
 
     use Exception;
+    use PDO;
     use processid\manager\ConnectionManager;
     use processid\manager\DbConnect;
     use processid\manager\Manager;
@@ -388,6 +389,147 @@
             $this->assertNotSame($reference, self::columnCacheKey('app', 'host2', 'db1', 'users'));
             $this->assertNotSame($reference, self::columnCacheKey('other', 'host1', 'db1', 'users'));
             $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'db1', 'orders'));
+        }
+
+        /**
+         * Critère d'acceptation : une fois le cache APCu chaud, la construction des managers n'exécute aucun SELECT sur le serveur
+         * (donc aucune lecture de information_schema). Le compteur est celui de la SESSION (Com_select) : ne jamais lire le compteur
+         * GLOBAL, pollué par les autres connexions. Il compte tous les SELECT de la connexion, y compris ceux de information_schema.
+         *
+         * @covers \processid\manager\Manager::recordFields
+         *
+         * @return void
+         */
+        public function testWarmColumnCacheExecutesNoSelectOnServer(): void
+        {
+            self::requireApcu($this);
+
+            $pdo = ConnectionManager::get()->pdo();
+            $selects = static function () use ($pdo): int {
+                $row = $pdo->query("SHOW SESSION STATUS LIKE 'Com_select'")->fetch(PDO::FETCH_NUM);
+                if ($row === false) {
+                    throw new RuntimeException('Com_select illisible (SHOW SESSION STATUS)');
+                }
+
+                return (int)$row[1];
+            };
+
+            // Calibrage : deux lectures consécutives du compteur donnent la même valeur (la lecture elle-même n'est pas comptée).
+            $calibration = $selects();
+            $this->assertSame($calibration, $selects(), 'Le compteur Com_select varie à vide');
+
+            // Témoin : cache APCu désactivé, la construction lit information_schema (au moins un SELECT).
+            $before = $selects();
+            new UsersManager();
+            $this->assertGreaterThan(0, $selects() - $before, 'Témoin : aucun SELECT compté (compteur lu sur une autre connexion ?)');
+
+            try {
+                // Réchauffage d'APCu pour les tables users_tests et secrets_tests.
+                Manager::clearMetadataCache();
+                Manager::enableColumnCache(60, 'manager-unit-test');
+                Manager::clearColumnCache();
+                new UsersManager();
+                new SecretManager();
+
+                // Nouveau « processus » : cache du processus vidé, APCu conservé.
+                Manager::clearMetadataCache();
+                $before = $selects();
+                new UsersManager();
+                new SecretManager();
+                $this->assertSame(0, $selects() - $before, 'Un SELECT a été exécuté alors que le cache APCu est chaud');
+            } finally {
+                Manager::enableColumnCache(60, 'manager-unit-test');
+                Manager::clearColumnCache();
+            }
+        }
+
+        /**
+         * Scénario de déploiement : une colonne ajoutée après le réchauffage d'APCu n'est pas vue tant que les entrées périmées sont
+         * lues (ce test documente ce comportement : il faut invalider), puis elle est vue après un changement de préfixe ou après
+         * clearColumnCache(). Table dédiée « cache_probe_tests » (créée puis supprimée par le test).
+         *
+         * @covers \processid\manager\Manager::enableColumnCache
+         * @covers \processid\manager\Manager::clearColumnCache
+         * @covers \processid\manager\Manager::recordFields
+         *
+         * @return void
+         */
+        public function testColumnAddedAfterWarmCacheIsSeenAfterPrefixChangeOrClear(): void
+        {
+            self::requireApcu($this);
+
+            $pdo = ConnectionManager::get()->pdo();
+            $pdo->exec('DROP TABLE IF EXISTS cache_probe_tests');
+            $pdo->exec('CREATE TABLE cache_probe_tests (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(50) NULL)');
+
+            try {
+                // Réchauffage sous le préfixe v1 : la colonne à venir n'existe pas encore.
+                Manager::enableColumnCache(60, 'manager-unit-test-v1');
+                Manager::clearColumnCache();
+                $warm = new DynamicTableManager('cache_probe_tests');
+                $this->assertTrue($warm->fieldExists('label'));
+                $this->assertFalse($warm->fieldExists('added_column'));
+
+                // Migration : colonne ajoutée.
+                $pdo->exec('ALTER TABLE cache_probe_tests ADD COLUMN added_column VARCHAR(10) NULL');
+
+                // Nouveau « processus », même préfixe : entrée périmée reprise, colonne invisible.
+                Manager::clearMetadataCache();
+                $this->assertFalse((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
+
+                // Nouveau préfixe (nouveau déploiement) : colonne vue.
+                Manager::clearMetadataCache();
+                Manager::enableColumnCache(60, 'manager-unit-test-v2');
+                $this->assertTrue((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
+
+                // Retour au préfixe v1 : l'entrée périmée est toujours là, donc colonne toujours invisible.
+                Manager::clearMetadataCache();
+                Manager::enableColumnCache(60, 'manager-unit-test-v1');
+                $this->assertFalse((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
+
+                // Purge du préfixe v1 : colonne vue.
+                $this->assertTrue(Manager::clearColumnCache());
+                Manager::clearMetadataCache();
+                $this->assertTrue((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
+            } finally {
+                $pdo->exec('DROP TABLE IF EXISTS cache_probe_tests');
+                foreach (['manager-unit-test-v1', 'manager-unit-test-v2'] as $prefix) {
+                    Manager::enableColumnCache(60, $prefix);
+                    Manager::clearColumnCache();
+                }
+            }
+        }
+
+        /**
+         * Repli : une entrée APCu qui n'est pas un tableau est ignorée (les colonnes sont relues en base) puis réécrite.
+         *
+         * @covers \processid\manager\Manager::recordFields
+         *
+         * @return void
+         */
+        public function testInvalidApcuPayloadIsIgnoredAndRewritten(): void
+        {
+            self::requireApcu($this);
+
+            $key = self::keyFor('manager-unit-test', 'users_tests');
+
+            try {
+                foreach (['not-an-array', false] as $payload) {
+                    Manager::enableColumnCache(60, 'manager-unit-test');
+                    Manager::clearMetadataCache();
+                    apcu_store($key, $payload, 60);
+
+                    $this->assertTrue((new UsersManager())->fieldExists('email'), 'Colonnes non relues en base');
+
+                    $rows = apcu_fetch($key, $success);
+                    $this->assertTrue($success, 'Colonnes non réécrites dans APCu');
+                    $this->assertIsArray($rows);
+                    $this->assertContains('email', array_column($rows, 'COLUMN_NAME'));
+                }
+            } finally {
+                Manager::enableColumnCache(60, 'manager-unit-test');
+                Manager::clearColumnCache();
+            }
         }
 
         /**
