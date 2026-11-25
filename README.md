@@ -307,8 +307,7 @@ Manager::enableColumnCache(ttl: 300, prefix: 'mon_application'); // retourne fal
   Le préfixe ne doit pas contenir le caractère `|`. La clé ne contient pas l'utilisateur : deux profils de connexion qui
   partagent hôte et base partagent la même entrée.
 - Le cache vit dans la mémoire partagée du processus maître PHP (php-fpm ou SAPI web) : il est partagé par toutes les
-  applications de ce maître et n'est vidé que par un redémarrage complet du service PHP (ne pas compter sur un simple
-  *reload*).
+  applications de ce maître et survit d'une requête à l'autre jusqu'à son invalidation (voir la puce suivante).
 - Après un changement de schéma : changer le préfixe (recommandé, voir « Invalidation au déploiement » ci-dessous), redémarrer
   complètement le service PHP (ne pas compter sur un simple *reload*), appeler `Manager::clearColumnCache()` **depuis le SAPI
   web** (la mémoire APCu de la CLI est distincte ; il ne vide que le préfixe configuré et que le serveur qui l'exécute), ou
@@ -359,7 +358,8 @@ Règles de livraison :
 - Les processus CLI de longue durée (démons, workers) ne bénéficient pas d'APCu (`apc.enable_cli=0` par défaut) et gardent la
   liste des colonnes de leur processus : les redémarrer après une migration, ou appeler `Manager::clearMetadataCache()`. Dans un
   script de migration, appeler `Manager::clearMetadataCache()` après un `ALTER TABLE` pour que la nouvelle colonne soit vue par
-  le même processus.
+  le même processus ; si ce script s'exécute avec le cache APCu actif (SAPI web), appeler aussi `Manager::clearColumnCache()`,
+  sinon l'entrée APCu périmée est relue.
 
 Mémoire : une entrée contient les lignes `information_schema` d'une table (de l'ordre de quelques centaines d'octets par colonne,
 soit plusieurs Ko à quelques dizaines de Ko pour une table large). `apc.shm_size` (32 Mo par défaut, partagé avec les autres
