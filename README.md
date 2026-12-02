@@ -273,6 +273,20 @@ $this->countAll();
 ## Débogage
 `$this->debugTxt()` contient la dernière requête et les éventuelles valeurs des binds.
 
+## Erreurs
+Une requête en échec, à la préparation ou à l'exécution, lève une `processid\manager\exception\QueryException` (héritée de `RuntimeException`), dont le message est aussi gardé dans `errorTxt()`. Condition : PDO en `ERRMODE_WARNING`, réglage de `DbConnect` (en `ERRMODE_EXCEPTION`, la `PDOException` d'origine remonte) ; `encrypt_column()`, `decrypt_column()` et `create_encrypted_fields_sortable()` ne sont pas concernées. Elle porte l'erreur de la requête : `getSqlState()`, `getDriverCode()`, `getDriverMessage()` et `getQuery()` ; `getCode()` vaut 0.
+- `DuplicateKeyException` (héritée de `QueryException`) : écriture refusée par un index unique (SQLSTATE `23000` et code `1062`), levée par `persist()`, `updateBy()` et `insertMultiple()`.
+- `RecordNotFoundException` : `findById()` sans ligne.
+```php
+try {
+    $manager->persist($commande);
+} catch (DuplicateKeyException) {
+    // valeur déjà prise : nouvel essai avec une autre valeur
+}
+```
+Le message masque les valeurs citées par le serveur (`Duplicate entry '***' for key …`) ; le texte complet reste dans `getDriverMessage()`, et l'avertissement PHP émis par PDO (`ERRMODE_WARNING`) le contient aussi. Le message contient la requête : le journaliser, ne pas le renvoyer tel quel à un client.
+`insertMultiple()` appelée dans une transaction ouverte s'y exécute sans la valider ni l'annuler ; sinon elle utilise sa propre transaction, annulée en cas d'échec.
+
 ## Caches des métadonnées
 
 ### Cache par classe (automatique)

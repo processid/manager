@@ -10,6 +10,7 @@
     use PDOStatement;
     use processid\manager\ConnectionManager;
     use processid\manager\DbConnect;
+    use processid\manager\exception\QueryException;
     use processid\manager\Manager;
     use processid\manager\unit\src\DynamicTableManager;
     use processid\manager\unit\src\FailingExecuteStatement;
@@ -450,6 +451,7 @@
                 new UsersManager();
                 $this->fail('Aucune exception levée');
             } catch (Exception $e) {
+                $this->assertInstanceOf(QueryException::class, $e);
                 $this->assertStringContainsString('recordFields():execute()', $e->getMessage());
             } finally {
                 $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);

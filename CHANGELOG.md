@@ -52,16 +52,55 @@ et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec
   un script de déploiement en CLI) et les anciennes entrées expirent avec le TTL. Ne pas combiner `ttl: 0` avec un préfixe qui
   change à chaque déploiement.
 
+#### Erreurs SQL typées (`processid\manager\exception`)
+
+- **`QueryException`** (hérite de `RuntimeException`) : toute requête en échec, à la préparation ou à
+  l'exécution, avec PDO en `ERRMODE_WARNING` (réglage de `DbConnect` ; en `ERRMODE_EXCEPTION`, la `PDOException`
+  d'origine remonte). Non concernées : `encrypt_column()`, `decrypt_column()` et `create_encrypted_fields_sortable()`,
+  inchangées. Accesseurs `getSqlState()`, `getDriverCode()`, `getDriverMessage()` (texte complet du serveur) et
+  `getQuery()` (requête avec ses marqueurs, sans les valeurs liées). `getCode()` vaut toujours 0. Le message et
+  `errorTxt()` masquent les valeurs citées par le serveur (`Duplicate entry '***' for key …`, `Incorrect … value: '***'
+  …`). L'avertissement PHP que PDO émet en `ERRMODE_WARNING` contient toujours la valeur brute.
+- **`DuplicateKeyException`** (hérite de `QueryException`) : écriture refusée par un index unique (SQLSTATE `23000`
+  **et** code `1062` ; une colonne NOT NULL ou une clé étrangère donnent aussi `23000`, avec un autre code). Levée par
+  `persist()` (insertion et mise à jour), `updateBy()` / `QueryBuilder::update()` et `insertMultiple()`.
+- **`RecordNotFoundException`** (hérite d'`Exception`) : `findById()` sans ligne, message inchangé (« Aucun résultat
+  pour l'ID : … »). Une erreur SQL lève une `QueryException`, distincte de ce cas.
+- Toutes héritent d'`Exception` : un `catch (Exception)` existant les attrape comme avant.
+
 ### 🐛 Corrigé
 
-- `recordFields()` : une erreur SQL à la lecture des colonnes (`execute()` en échec) lève une `Exception` dont
-  le message reprend `errorInfo()` de la requête. Auparavant le contrôle portait sur la mauvaise variable : la
-  liste des colonnes restait vide et l'erreur apparaissait plus loin sous la forme « Le champ … n'existe pas ».
+- Erreur à l'exécution d'une requête (`persist()`, `updateBy()`, `deleteBy()`, `delete()`, `findBy()`, `countBy()`) :
+  le message était construit avec `PDO::errorInfo()`, l'état de la **connexion** (`00000`), au
+  lieu de l'erreur de la **requête** (`PDOStatement::errorInfo()`, ex. `23000` / `1062`). Un doublon ne pouvait pas
+  être distingué d'une autre erreur.
+- `findById()`, `findByIds()`, `findAll()` et `countAll()` ne contrôlaient pas l'exécution : une erreur SQL donnait
+  « Aucun résultat pour l'ID », une liste vide ou 0. Elles lèvent une `QueryException`.
+- `insertMultiple()` :
+  - un échec d'exécution annulait la transaction sans lever d'exception ;
+  - appelée dans une transaction ouverte par l'appelant, son `beginTransaction()` levait une `PDOException`
+    (« There is already an active transaction ») et l'annulation qui suivait défaisait le travail de l'appelant.
+    Elle s'exécute désormais dans la transaction de l'appelant, sans la valider ni l'annuler ;
+  - l'exception d'origine est relancée (avant : `new Exception($e->getMessage())`, type perdu).
+- `recordFields()` : une erreur SQL à la lecture des colonnes lève une `QueryException`. Avant : à l'exécution, la
+  liste des colonnes restait vide (contrôle sur la mauvaise variable) et l'erreur apparaissait plus loin sous la forme
+  « Le champ … n'existe pas » ; à la préparation (ex. connexion perdue), erreur fatale `E_USER_ERROR`.
+- `QueryBuilder` : un Manager de jointure ou de champ qui ne peut pas être construit (ex. lecture des colonnes en
+  échec) lève toujours `ManagerNotFoundException`, avec désormais l'erreur d'origine en `previous`.
+- Tests : espace de noms des classes de test `Orders` et `OrdersManager` (déclarées hors de
+  `processid\manager\unit\src`, donc introuvables).
 
 ### 📋 Note de mise à jour
 
-- Changements **rétro-compatibles** : aucune signature modifiée, aucune ligne à changer dans les projets
-  utilisateurs ; le gain du cache par classe est automatique.
+- Aucune signature modifiée ; le gain du cache par classe est automatique. Seul le comportement en cas d'erreur SQL
+  change (ci-dessous) : les appelants qui attrapent `Exception` ne sont pas touchés.
+- Erreurs SQL, ce qui change pour l'appelant :
+  - `insertMultiple()` lève une exception en cas d'échec (avant : retour silencieux, rien d'inséré) ;
+  - une lecture en échec lève une `QueryException` au lieu de rendre une liste vide, 0 ou « Aucun résultat » ;
+  - le message porte le SQLSTATE, le code et le texte de l'erreur, au même format qu'avant (`Erreur dans
+    add():execute() - 23000 - 1062 - Duplicate entry '***' for key 'email' - INSERT …`), valeurs masquées ; il contient
+    toujours la requête (noms de tables et de colonnes) : ne pas le renvoyer tel quel à un client ;
+  - `persist(…, ignore: true)` sans ligne insérée lève toujours `Exception('Aucune ligne ajoutée')`.
 - Effet observable déjà connu (identique au cache statique des colonnes existant) : un changement de
   schéma n'est vu qu'au processus suivant, ou après `Manager::clearMetadataCache()`.
 - Le modèle n'est plus instancié par le constructeur du Manager aux `new` suivants d'une même classe

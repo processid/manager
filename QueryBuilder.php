@@ -8,7 +8,9 @@
     use processid\manager\enum\QueryFunction;
     use processid\manager\enum\QueryOperator;
     use processid\manager\enum\QuerySequenceType;
+    use processid\manager\exception\DuplicateKeyException;
     use processid\manager\exception\ManagerNotFoundException;
+    use processid\manager\exception\QueryException;
     use Throwable;
     
     /**
@@ -99,7 +101,7 @@
          * @return array
          *
          * @throws Exception Si la classe spécifiée n'existe pas.
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          * @throws LogicException Si une parenthèse de condition a été ouverte et n'a pas été fermée.
          *
          * @see Manager::findBy()
@@ -114,7 +116,7 @@
          *
          * @return int
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          * @throws LogicException Si une parenthèse de condition a été ouverte et n'a pas été fermée.
          *
          * @see Manager::countBy()
@@ -129,6 +131,10 @@
          *
          * @param array $dataUpdate
          * @return int
+         *
+         * @throws DuplicateKeyException Si un index unique refuse l'écriture.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws LogicException Si une parenthèse de condition a été ouverte et n'a pas été fermée.
          */
         public function update(array $dataUpdate): int
         {
@@ -139,6 +145,9 @@
          * Supprime les données du resultat de l'arg.
          *
          * @return int
+         *
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws LogicException Si une parenthèse de condition a été ouverte et n'a pas été fermée.
          */
         public function delete(): int
         {
@@ -576,8 +585,9 @@
                     
                     return $manager;
                 }
-            } catch (Throwable) {
-                throw new ManagerNotFoundException("La classe '$table' n'est pas un Manager valide.");
+            } catch (Throwable $e) {
+                // L'erreur d'origine (ex. lecture des colonnes en échec) reste lisible en previous.
+                throw new ManagerNotFoundException("La classe '$table' n'est pas un Manager valide.", 0, $e);
             }
             
             if (str_contains($table, '\\') || preg_match('/^[A-Z]/', $table)) {

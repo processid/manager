@@ -12,7 +12,10 @@
     use processid\manager\attributes\ID;
     use processid\manager\attributes\Table;
     use processid\manager\enum\QueryOperator;
+    use processid\manager\exception\DuplicateKeyException;
     use processid\manager\exception\ManagerNotFoundException;
+    use processid\manager\exception\QueryException;
+    use processid\manager\exception\RecordNotFoundException;
     use ReflectionClass;
     use RuntimeException;
     use Throwable;
@@ -314,7 +317,9 @@
          *
          * @return object
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si un champ demandé n'existe pas.
+         * @throws RecordNotFoundException Si aucune ligne ne porte cet identifiant.
          */
         public function findById(int $id, string|array $fields = '*', null|DbConnect|string $connexion = null): object
         {
@@ -323,18 +328,19 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    $this->setErrorTxt('Erreur dans findById():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql . ' - :id=' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('findById():prepare()', $sql, ' - :id=' . $id);
                 }
                 
                 $stmt->bindValue(':' . $this->tableIdField(), $id, PDO::PARAM_INT);
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findById():execute()', $stmt, $sql, ' - :id=' . $id);
+                }
                 
                 if ($result = $stmt->fetch(PDO::FETCH_ASSOC)) {
                     
                     return $this->fetchOne($result);
                 } else {
-                    throw new Exception('Aucun résultat pour l\'ID : ' . $id . ' dans la table : ' . $this->tableName());
+                    throw new RecordNotFoundException('Aucun résultat pour l\'ID : ' . $id . ' dans la table : ' . $this->tableName());
                 }
             });
         }
@@ -348,7 +354,8 @@
          *
          * @return array
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si le tableau des IDs est vide ou si un champ demandé n'existe pas.
          */
         public function findByIds(array $taIds, string|array $fields = '*', null|DbConnect|string $connexion = null): array
         {
@@ -362,10 +369,12 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans findByIds():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('findByIds():prepare()', $sql);
                 }
                 
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findByIds():execute()', $stmt, $sql);
+                }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC));
             });
@@ -381,7 +390,8 @@
          * @return object[]
          *
          * @throws Exception Si la classe spécifiée n'existe pas.
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function findBy(array $arg = array(), ?string $classname = null, null|DbConnect|string $connexion = null): array
         {
@@ -403,15 +413,13 @@
                 $this->setDebugTxt($request, true);
                 
                 if (false === ($stmt = $this->db->pdo()->prepare($request))) {
-                    $this->setErrorTxt('Erreur dans search():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('search():prepare()', $request);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans search():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('search():execute()', $stmt, $request);
                 }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC), $classname);
@@ -426,7 +434,8 @@
          *
          * @return int
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function countBy(array $arg = array(), null|DbConnect|string $connexion = null): int
         {
@@ -436,15 +445,13 @@
                 $this->setDebugTxt($request, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($request)) {
-                    $this->setErrorTxt('Erreur dans countBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('countBy():prepare()', $request);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans countBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('countBy():execute()', $stmt, $request);
                 }
                 
                 return (int)$stmt->fetchColumn();
@@ -461,7 +468,9 @@
          *
          * @return int
          *
-         * @throws Exception
+         * @throws DuplicateKeyException Si un index unique refuse l'écriture.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function updateBy(array $arg, array $dataUpdate, null|DbConnect|string $connexion = null): int
         {
@@ -499,8 +508,7 @@
                 
                 $this->setDebugTxt($requestUpdate, true);
                 if (false === $stmt = $this->db->pdo()->prepare($requestUpdate)) {
-                    $this->setErrorTxt('Erreur dans updateBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestUpdate);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('updateBy():prepare()', $requestUpdate);
                 }
                 
                 $this->_bindParamsStmt($stmt);
@@ -509,8 +517,7 @@
                 }
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans updateBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestUpdate);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('updateBy():execute()', $stmt, $requestUpdate);
                 }
                 
                 return $stmt->rowCount();
@@ -524,7 +531,8 @@
          * @param DbConnect|string|null $connexion
          *
          * @return int
-         * @throws Exception
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function deleteBy(array $arg, null|DbConnect|string $connexion = null): int
         {
@@ -555,15 +563,13 @@
                 
                 // Préparer la requête
                 if (false === $stmt = $this->db->pdo()->prepare($requestDelete)) {
-                    $this->setErrorTxt('Erreur dans deleteBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestDelete);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('deleteBy():prepare()', $requestDelete);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 // Exécuter la requête
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans deleteBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestDelete);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('deleteBy():execute()', $stmt, $requestDelete);
                 }
                 
                 return $stmt->rowCount();
@@ -580,7 +586,7 @@
          * @return array tableau associatif des éléments trouvés.
          *
          * @throws Exception Si le champ spécifié n'existe pas.
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function findAll(string|array $fields = '*', array $sort = [], null|DbConnect|string $connexion = null): array
         {
@@ -600,9 +606,11 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans findAll():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('findAll():prepare()', $sql);
                 }
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findAll():execute()', $stmt, $sql);
+                }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC));
             });
@@ -615,7 +623,7 @@
          *
          * @return int
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function countAll(null|DbConnect|string $connexion = null): int
         {
@@ -624,9 +632,11 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans countAll():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('countAll():prepare()', $sql);
                 }
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('countAll():execute()', $stmt, $sql);
+                }
                 
                 return (int)$stmt->fetchColumn();
             });
@@ -642,7 +652,9 @@
          *
          * @return object
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws DuplicateKeyException Si un index unique refuse l'écriture.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si $ignore est vrai et qu'aucune ligne n'est ajoutée.
          */
         public function persist(object $object, array|string $fields = '', bool $ignore = false, null|DbConnect|string $connexion = null): object
         {
@@ -660,12 +672,17 @@
         /**
          * Insertion multiple de models
          *
+         * Dans une transaction ouverte par l'appelant, la requête s'y exécute sans la valider ni l'annuler ; sinon, elle
+         * s'exécute dans une transaction propre, annulée en cas d'échec.
+         *
          * @param array $models
          * @param bool $ignore
          * @param DbConnect|string|null $connexion
          *
          * @return void
-         * @throws Exception
+         * @throws DuplicateKeyException Si un index unique refuse une ligne (aucune ligne n'est insérée sur une table
+         * transactionnelle).
+         * @throws QueryException Si la requête échoue.
          */
         public function insertMultiple(array $models, bool $ignore = false, null|DbConnect|string $connexion = null): void
         {
@@ -713,20 +730,31 @@
                     }
                     $this->setDebugTxt($sql, true);
                     
+                    // Transaction propre seulement si l'appelant n'en a pas ouvert : sinon son travail resterait à sa charge.
+                    $pdo = $this->db->pdo();
+                    $ownTransaction = !$pdo->inTransaction();
+                    if ($ownTransaction && false === $pdo->beginTransaction()) {
+                        throw $this->_prepareError('insertMultiple():beginTransaction()', $sql);
+                    }
                     try {
-                        $this->db->pdo()->beginTransaction();
-                        if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                            throw new Exception('Erreur dans insertMultiple():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                        if (false === $stmt = $pdo->prepare($sql)) {
+                            throw $this->_prepareError('insertMultiple():prepare()', $sql);
                         }
-                        $result = $stmt->execute($params);
-                        if ($result) {
-                            $this->db->pdo()->commit(); // Valider la transaction
-                        } else {
-                            $this->db->pdo()->rollBack(); // Annuler en cas d'échec
+                        if (false === $stmt->execute($params)) {
+                            throw $this->_executeError('insertMultiple():execute()', $stmt, $sql);
                         }
-                    } catch (Exception $e) {
-                        $this->db->pdo()->rollBack(); // Annuler en cas d'échec
-                        throw new Exception($e->getMessage());
+                        if ($ownTransaction && false === $pdo->commit()) {
+                            throw $this->_prepareError('insertMultiple():commit()', $sql);
+                        }
+                    } catch (Throwable $e) {
+                        if ($ownTransaction) {
+                            try {
+                                $pdo->rollBack();
+                            } catch (Throwable) {
+                                // L'erreur d'origine prime sur celle de l'annulation (ex. aucune transaction active).
+                            }
+                        }
+                        throw $e;
                     }
                 }
             });
@@ -740,7 +768,7 @@
          *
          * @return void
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function delete(int $id, null|DbConnect|string $connexion = null): void
         {
@@ -749,16 +777,14 @@
                 $this->setDebugTxt($requete, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                    $this->setErrorTxt('Erreur dans delete():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - ID:' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('delete():prepare()', $requete, ' - ID:' . $id);
                 }
                 
                 $stmt->bindValue(':' . $this->tableIdField(), $id, PDO::PARAM_INT);
                 $this->setDebugTxt('bind:' . $this->tableIdField() . ' = ' . $id . ' (INTEGER');
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans delete():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - ID:' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('delete():execute()', $stmt, $requete, ' - ID:' . $id);
                 }
             });
         }
@@ -1157,14 +1183,14 @@
             if ($rows === null) {
                 $query = $this->db->pdo()->prepare($requete);
                 if ($query === false) {
-                    trigger_error('Erreur dans recordFields():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete, E_USER_ERROR);
+                    throw $this->_prepareError('recordFields():prepare()', $requete);
                 }
 
                 $query->bindValue(':tableName', $this->tableName(), PDO::PARAM_STR);
 
                 $executed = $query->execute();
                 if ($executed === false) {
-                    throw new Exception('Erreur dans recordFields():execute() - ' . implode(' - ', array_map('strval', $query->errorInfo())) . ' - ' . $requete);
+                    throw $this->_executeError('recordFields():execute()', $query, $requete);
                 }
 
                 $rows = [];
@@ -1231,6 +1257,42 @@
         protected function encryptedFieldsSortableCreate(): bool
         {
             return $this->_encryptedFieldsSortableCreate;
+        }
+        
+        /**
+         * Exception d'une préparation (ou d'une opération sur la connexion) en échec, gardée aussi dans errorTxt().
+         *
+         * @param string $context Méthode en échec (ex. « add():prepare() »).
+         * @param string $query
+         * @param string $detail Texte ajouté à la fin du message.
+         *
+         * @return QueryException
+         */
+        private function _prepareError(string $context, string $query, string $detail = ''): QueryException
+        {
+            $e = QueryException::fromConnection($context, $this->db->pdo(), $query, $detail);
+            $this->setErrorTxt($e->getMessage());
+            
+            return $e;
+        }
+        
+        /**
+         * Exception d'une exécution en échec, lue sur la requête (DuplicateKeyException pour un doublon), gardée aussi dans
+         * errorTxt().
+         *
+         * @param string $context Méthode en échec (ex. « add():execute() »).
+         * @param PDOStatement $stmt
+         * @param string $query
+         * @param string $detail Texte ajouté à la fin du message.
+         *
+         * @return QueryException
+         */
+        private function _executeError(string $context, PDOStatement $stmt, string $query, string $detail = ''): QueryException
+        {
+            $e = QueryException::fromStatement($context, $stmt, $this->db->pdo(), $query, $detail);
+            $this->setErrorTxt($e->getMessage());
+            
+            return $e;
         }
         
         /**
@@ -1915,8 +1977,8 @@
          *
          * @return object Instance du modèle sauvegardé avec l'ID de la ligne.
          *
-         * @throws Exception Si une erreur survient lors de la préparation.
-         * @throws Exception Si une erreur survient lors de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue (DuplicateKeyException pour un doublon).
+         * @throws Exception Si $ignore est vrai et qu'aucune ligne n'est ajoutée.
          */
         protected function _add(object $object, bool $ignore = false): object
         {
@@ -1941,8 +2003,7 @@
             $this->setDebugTxt($requete, true);
             
             if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                $this->setErrorTxt('Erreur dans add():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_prepareError('add():prepare()', $requete);
             }
             
             // Boucle sur les champs renseignés pour les bind
@@ -1951,8 +2012,7 @@
             }
             
             if (false === $stmt->execute()) {
-                $this->setErrorTxt('Erreur dans add():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_executeError('add():execute()', $stmt, $requete);
             }
             
             if ($ignore && !$stmt->rowCount()) {
@@ -1972,8 +2032,7 @@
          *
          * @return mixed
          *
-         * @throws Exception Si une erreur survient lors de la préparation.
-         * @throws Exception Si une erreur survient lors de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue (DuplicateKeyException pour un doublon).
          */
         protected function _update(object $object, string|array $taFieldsUpdate = ''): object
         {
@@ -2011,8 +2070,7 @@
             $this->setDebugTxt($requete, true);
             
             if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                $this->setErrorTxt('Erreur dans update():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_prepareError('update():prepare()', $requete);
             }
             
             // Boucle sur les champs renseignés pour les bind
@@ -2026,8 +2084,7 @@
             $this->setDebugTxt('bind:' . $this->tableIdField() . ' = ' . $object->$field() . ' (INTEGER)');
 
             if (false === $stmt->execute()) {
-                $this->setErrorTxt('Erreur dans update():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_executeError('update():execute()', $stmt, $requete);
             }
             
             return $object;
