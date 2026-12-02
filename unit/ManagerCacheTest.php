@@ -7,10 +7,12 @@
 
     use Exception;
     use PDO;
+    use PDOStatement;
     use processid\manager\ConnectionManager;
     use processid\manager\DbConnect;
     use processid\manager\Manager;
     use processid\manager\unit\src\DynamicTableManager;
+    use processid\manager\unit\src\FailingExecuteStatement;
     use processid\manager\unit\src\InvalidFieldManager;
     use processid\manager\unit\src\SecretManager;
     use processid\manager\unit\src\UsersManager;
@@ -347,7 +349,9 @@
         }
 
         /**
-         * clearColumnCache() ne supprime que les entrées du préfixe configuré.
+         * clearColumnCache() ne supprime que les entrées du préfixe configuré, y compris face à un préfixe qui le prolonge
+         * après un « | » (le séparateur des clés). En CLI, il supprime les entrées du processus mais retourne false : le
+         * cache du serveur web n'est pas vidé.
          *
          * @covers \processid\manager\Manager::clearColumnCache
          *
@@ -357,38 +361,99 @@
         {
             self::requireApcu($this);
 
-            $otherKey = self::keyFor('manager-unit-test-other', 'users_tests');
-            apcu_store($otherKey, [self::fakeColumnRow('id')]);
+            $otherKeys = [
+                self::keyFor('manager-unit-test-other', 'users_tests'),
+                self::keyFor('manager-unit-test|other', 'users_tests'),
+            ];
+            foreach ($otherKeys as $otherKey) {
+                apcu_store($otherKey, [self::fakeColumnRow('id')]);
+            }
             try {
                 Manager::enableColumnCache(60, 'manager-unit-test');
                 new UsersManager();
                 $key = self::keyFor('manager-unit-test', 'users_tests');
                 $this->assertTrue(apcu_exists($key));
 
-                $this->assertTrue(Manager::clearColumnCache());
+                $this->assertSame('cli', PHP_SAPI);
+                $this->assertFalse(Manager::clearColumnCache(), 'En CLI, clearColumnCache() doit retourner false');
                 $this->assertFalse(apcu_exists($key));
-                $this->assertTrue(apcu_exists($otherKey));
+                foreach ($otherKeys as $otherKey) {
+                    $this->assertTrue(apcu_exists($otherKey), 'Entrée d\'un autre préfixe supprimée : ' . $otherKey);
+                }
             } finally {
-                apcu_delete($otherKey);
+                foreach ($otherKeys as $otherKey) {
+                    apcu_delete($otherKey);
+                }
             }
         }
 
         /**
-         * La clé distingue le préfixe, l'hôte, la base et la table.
+         * La clé distingue le préfixe, l'hôte, l'utilisateur, la base et la table ; un « | » dans une partie ne se confond
+         * pas avec le séparateur.
          *
          * @covers \processid\manager\Manager::columnCacheKey
          *
          * @return void
          */
-        public function testColumnCacheKeyIsDistinctPerPrefixHostDatabaseAndTable(): void
+        public function testColumnCacheKeyIsDistinctPerPrefixHostUserDatabaseAndTable(): void
         {
-            $reference = self::columnCacheKey('app', 'host1', 'db1', 'users');
+            $reference = self::columnCacheKey('app', 'host1', 'user1', 'db1', 'users');
 
-            $this->assertSame($reference, self::columnCacheKey('app', 'host1', 'db1', 'users'));
-            $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'db2', 'users'));
-            $this->assertNotSame($reference, self::columnCacheKey('app', 'host2', 'db1', 'users'));
-            $this->assertNotSame($reference, self::columnCacheKey('other', 'host1', 'db1', 'users'));
-            $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'db1', 'orders'));
+            $this->assertSame($reference, self::columnCacheKey('app', 'host1', 'user1', 'db1', 'users'));
+            $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'user1', 'db2', 'users'));
+            $this->assertNotSame($reference, self::columnCacheKey('app', 'host2', 'user1', 'db1', 'users'));
+            $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'user2', 'db1', 'users'));
+            $this->assertNotSame($reference, self::columnCacheKey('other', 'host1', 'user1', 'db1', 'users'));
+            $this->assertNotSame($reference, self::columnCacheKey('app', 'host1', 'user1', 'db1', 'orders'));
+            $this->assertNotSame(self::columnCacheKey('a|b', 'c', 'u', 'd', 't'), self::columnCacheKey('a', 'b|c', 'u', 'd', 't'));
+        }
+
+        /**
+         * La clé utilisée par un manager dépend de l'utilisateur de sa connexion ; sans base configurée, pas de cache (la
+         * lecture porte sur DATABASE(), que la clé ne pourrait pas refléter).
+         *
+         * @covers \processid\manager\Manager::_columnCacheKey
+         *
+         * @return void
+         */
+        public function testManagerColumnCacheKeyDependsOnUserAndRequiresDatabase(): void
+        {
+            self::requireApcu($this);
+
+            Manager::enableColumnCache(60, 'manager-unit-test');
+            $keyOf = static fn(Manager $manager): ?string => (new ReflectionMethod(Manager::class, '_columnCacheKey'))->invoke($manager);
+            $manager = new UsersManager();
+            $this->assertSame(self::keyFor('manager-unit-test', 'users_tests'), $keyOf($manager));
+
+            $otherUser = clone ConnectionManager::get();
+            $otherUser->setUser('other_user');
+            $this->assertNotSame(self::keyFor('manager-unit-test', 'users_tests'), $keyOf($manager->setDb($otherUser)));
+
+            $noDatabase = clone ConnectionManager::get();
+            $noDatabase->setDatabase('');
+            $this->assertNull($keyOf($manager->setDb($noDatabase)));
+        }
+
+        /**
+         * Une erreur SQL à la lecture des colonnes lève une exception explicite, au lieu d'une liste vide qui se traduisait
+         * plus loin par « Le champ … n'existe pas ».
+         *
+         * @covers \processid\manager\Manager::recordFields
+         *
+         * @return void
+         */
+        public function testRecordFieldsThrowsWhenColumnReadFails(): void
+        {
+            $pdo = ConnectionManager::get()->pdo();
+            $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [FailingExecuteStatement::class]);
+            try {
+                new UsersManager();
+                $this->fail('Aucune exception levée');
+            } catch (Exception $e) {
+                $this->assertStringContainsString('recordFields():execute()', $e->getMessage());
+            } finally {
+                $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
+            }
         }
 
         /**
@@ -487,8 +552,8 @@
                 Manager::enableColumnCache(60, 'manager-unit-test-v1');
                 $this->assertFalse((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
 
-                // Purge du préfixe v1 : colonne vue.
-                $this->assertTrue(Manager::clearColumnCache());
+                // Purge du préfixe v1 : colonne vue (en CLI, clearColumnCache() vide le cache du processus mais retourne false).
+                $this->assertFalse(Manager::clearColumnCache());
                 Manager::clearMetadataCache();
                 $this->assertTrue((new DynamicTableManager('cache_probe_tests'))->fieldExists('added_column'));
             } finally {
@@ -602,14 +667,15 @@
         /**
          * @param string $prefix
          * @param string $host
+         * @param string $user
          * @param string $database
          * @param string $table
          *
          * @return string
          */
-        private static function columnCacheKey(string $prefix, string $host, string $database, string $table): string
+        private static function columnCacheKey(string $prefix, string $host, string $user, string $database, string $table): string
         {
-            return (new ReflectionMethod(Manager::class, 'columnCacheKey'))->invoke(null, $prefix, $host, $database, $table);
+            return (new ReflectionMethod(Manager::class, 'columnCacheKey'))->invoke(null, $prefix, $host, $user, $database, $table);
         }
 
         /**
@@ -624,7 +690,7 @@
         {
             $db = ConnectionManager::get();
 
-            return self::columnCacheKey($prefix, (string)$db->host(), (string)$db->database(), $table);
+            return self::columnCacheKey($prefix, (string)$db->host(), (string)$db->user(), (string)$db->database(), $table);
         }
 
         /**

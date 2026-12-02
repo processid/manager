@@ -86,6 +86,14 @@
             return $this->_database;
         }
 
+        /**
+         * Utilisateur de la connexion tel que configuré (null s'il n'a pas été fourni).
+         */
+        public function user(): ?string
+        {
+            return $this->_user;
+        }
+
         public function setHost($host): void
         {
             if (is_string($host)) {

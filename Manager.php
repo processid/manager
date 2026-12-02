@@ -130,7 +130,7 @@
          * @param int $ttl Durée de vie des entrées en secondes (0 = sans expiration, purge par clearColumnCache() ; à éviter avec un
          * préfixe qui change à chaque déploiement : les entrées des anciens préfixes ne seraient jamais libérées).
          * @param string $prefix Préfixe des clés, pour distinguer plusieurs applications partageant le même APCu et pour invalider le
-         * cache au déploiement : le faire changer à chaque déploiement, après les migrations (voir README). Sans le caractère « | ».
+         * cache au déploiement : le faire changer à chaque déploiement, après les migrations (voir README).
          *
          * @return bool true si le cache est actif.
          */
@@ -172,7 +172,10 @@
          * Supprime de APCu les entrées du cache des colonnes portant le préfixe configuré (par exemple après un changement
          * de schéma). La liste des colonnes mémorisée dans le processus courant n'est pas concernée : voir clearMetadataCache().
          *
-         * @return bool false si APCu n'est pas disponible.
+         * En CLI (avec apc.enable_cli=1), la mémoire APCu est propre au processus : ses entrées sont supprimées, mais le cache
+         * du serveur web n'est pas vidé, d'où le retour false.
+         *
+         * @return bool true si les entrées ont été supprimées dans un SAPI web ; false si APCu n'est pas disponible ou en CLI.
          */
         public static function clearColumnCache(): bool
         {
@@ -180,10 +183,10 @@
                 return false;
             }
 
-            $pattern = '/^' . preg_quote(self::COLUMN_CACHE_NAMESPACE . '|' . self::$_columnCachePrefix . '|', '/') . '/';
+            $pattern = '/^' . preg_quote(self::COLUMN_CACHE_NAMESPACE . '|' . rawurlencode(self::$_columnCachePrefix) . '|', '/') . '/';
             apcu_delete(new \APCUIterator($pattern, APC_ITER_KEY));
 
-            return true;
+            return !in_array(PHP_SAPI, ['cli', 'phpdbg'], true);
         }
         
         /**
@@ -1160,8 +1163,8 @@
                 $query->bindValue(':tableName', $this->tableName(), PDO::PARAM_STR);
 
                 $executed = $query->execute();
-                if ($query === false) {
-                    trigger_error('Erreur dans recordFields():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete, E_USER_ERROR);
+                if ($executed === false) {
+                    throw new Exception('Erreur dans recordFields():execute() - ' . implode(' - ', array_map('strval', $query->errorInfo())) . ' - ' . $requete);
                 }
 
                 $rows = [];
@@ -1169,8 +1172,8 @@
                     $rows[] = $results;
                 }
 
-                // Seul un résultat lu avec succès et non vide est partagé (une table absente n'est pas mémorisée hors du processus).
-                if ($cacheKey !== null && $executed !== false && $rows !== []) {
+                // Seul un résultat non vide est partagé (une table absente n'est pas mémorisée hors du processus).
+                if ($cacheKey !== null && $rows !== []) {
                     apcu_store($cacheKey, $rows, self::$_columnCacheTtl);
                 }
             }
@@ -1263,7 +1266,8 @@
         }
 
         /**
-         * Clé APCu des colonnes de la table du manager, ou null si le cache des colonnes est désactivé.
+         * Clé APCu des colonnes de la table du manager, ou null si le cache des colonnes est désactivé ou si la connexion n'a
+         * pas de base configurée (la lecture porte sur DATABASE(), que la clé ne pourrait pas refléter).
          *
          * @return string|null
          */
@@ -1273,22 +1277,30 @@
                 return null;
             }
 
-            return self::columnCacheKey(self::$_columnCachePrefix, (string)$this->db->host(), (string)$this->db->database(), $this->tableName());
+            $database = (string)$this->db->database();
+            if ($database === '') {
+                return null;
+            }
+
+            return self::columnCacheKey(self::$_columnCachePrefix, (string)$this->db->host(), (string)$this->db->user(), $database, $this->tableName());
         }
 
         /**
-         * Construit une clé du cache APCu des colonnes : préfixe applicatif + hôte + base + table.
+         * Construit une clé du cache APCu des colonnes : préfixe applicatif + hôte + utilisateur + base + table. L'utilisateur
+         * en fait partie car information_schema ne renvoie que les colonnes qu'il peut voir. Chaque partie est encodée
+         * (rawurlencode) : un « | » dans une partie ne peut pas se confondre avec le séparateur.
          *
          * @param string $prefix
          * @param string $host
+         * @param string $user
          * @param string $database
          * @param string $table
          *
          * @return string
          */
-        private static function columnCacheKey(string $prefix, string $host, string $database, string $table): string
+        private static function columnCacheKey(string $prefix, string $host, string $user, string $database, string $table): string
         {
-            return self::COLUMN_CACHE_NAMESPACE . '|' . $prefix . '|' . $host . '|' . $database . '|' . $table;
+            return self::COLUMN_CACHE_NAMESPACE . '|' . implode('|', array_map('rawurlencode', [$prefix, $host, $user, $database, $table]));
         }
         
         /**

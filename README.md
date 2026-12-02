@@ -288,8 +288,8 @@ Sans cache, la structure de chaque table utilisée est relue dans `information_s
 // Retourne false si APCu est indisponible (cas par défaut en CLI) : le comportement est alors celui sans cache.
 Manager::enableColumnCache(ttl: 300, prefix: 'mon_application-' . $deploymentId);
 ```
-- Clé : préfixe + hôte + base + table. Le préfixe ne doit pas contenir `|` ; l'utilisateur de la connexion ne fait pas partie de la clé.
-- `Manager::clearColumnCache()` vide les entrées du préfixe courant, uniquement sur le serveur qui l'exécute et depuis le SAPI web (la mémoire APCu de la CLI est distincte).
+- Clé : préfixe + hôte + utilisateur + base + table. Sans base configurée pour la connexion, le cache n'est pas utilisé ; un `USE` sur une connexion n'est pas compatible avec le cache.
+- `Manager::clearColumnCache()` vide les entrées du préfixe courant, uniquement sur le serveur qui l'exécute. En CLI, la mémoire APCu est distincte de celle du serveur web : la méthode retourne alors `false`.
 - `Manager::disableColumnCache()` désactive le cache, `Manager::isColumnCacheEnabled()` indique s'il est actif.
 
 #### Invalidation au déploiement

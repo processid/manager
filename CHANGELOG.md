@@ -5,7 +5,7 @@ Tous les changements notables de ce projet seront documentés dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec/v2.0.0.html).
 
-## [3.3.0] - 2026-11-25
+## [3.3.0] - 2026-12-02
 
 ### 🚀 Ajouté
 
@@ -35,17 +35,28 @@ et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec
   `Manager::disableColumnCache()`, `Manager::isColumnCacheEnabled()`, `Manager::clearColumnCache()`.
 - **Sans appel à `enableColumnCache()`, aucun appel APCu n'est fait** : comportement strictement
   identique à la version précédente.
-- Clé = préfixe applicatif + hôte + base (de la configuration de la connexion) + table. Seul un résultat
-  non vide est stocké (une table absente n'est pas mémorisée hors du processus).
+- Clé = préfixe applicatif + hôte + utilisateur + base (de la configuration de la connexion) + table, chaque
+  partie étant encodée (un `|` ne peut pas se confondre avec le séparateur). L'utilisateur en fait partie car
+  `information_schema` ne renvoie que les colonnes qu'il peut voir. Seul un résultat non vide est stocké
+  (une table absente n'est pas mémorisée hors du processus).
+- Sans base configurée pour la connexion, le cache n'est pas utilisé (la lecture porte sur `DATABASE()`, que
+  la clé ne peut pas refléter). Un `USE` sur une connexion n'est pas compatible avec le cache.
+- `clearColumnCache()` ne retourne `true` que dans un SAPI web : en CLI (avec `apc.enable_cli=1`), il vide la
+  mémoire APCu du processus mais retourne `false`, le cache du serveur web n'étant pas vidé.
 - Repli silencieux : si APCu est absent ou désactivé (`apcu_enabled()` faux, cas par défaut en CLI),
   `enableColumnCache()` retourne `false` et le cache reste désactivé.
-- `DbConnect` expose deux accesseurs en lecture : `host()` et `database()`.
+- `DbConnect` expose trois accesseurs en lecture : `host()`, `user()` et `database()`.
 - **Invalidation au déploiement** : le paquet ne détecte pas un changement de schéma. Passer à `enableColumnCache()` un
   **préfixe unique par déploiement** (identifiant de build ou de déploiement, pas un simple numéro de version), lu sans coût à
   chaque requête et qui change **après** la fin des migrations : les clés changent, aucune purge n'est à lancer (y compris depuis
   un script de déploiement en CLI) et les anciennes entrées expirent avec le TTL. Ne pas combiner `ttl: 0` avec un préfixe qui
   change à chaque déploiement.
-- Le préfixe ne doit pas contenir le caractère `|` ; la clé ne contient pas l'utilisateur de la connexion.
+
+### 🐛 Corrigé
+
+- `recordFields()` : une erreur SQL à la lecture des colonnes (`execute()` en échec) lève une `Exception` dont
+  le message reprend `errorInfo()` de la requête. Auparavant le contrôle portait sur la mauvaise variable : la
+  liste des colonnes restait vide et l'erreur apparaissait plus loin sous la forme « Le champ … n'existe pas ».
 
 ### 📋 Note de mise à jour
 
@@ -57,7 +68,7 @@ et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec
   (il ne servait qu'à la réflexion) : un constructeur de modèle à effet de bord n'est donc plus appelé
   qu'au premier `new` du Manager dans le processus.
 - Cache APCu : il vit dans la mémoire partagée du processus maître PHP (php-fpm ou SAPI web) et est
-  partagé par toutes les applications de ce maître (d'où le préfixe et la clé hôte + base + table). Après
+  partagé par toutes les applications de ce maître (d'où le préfixe et la clé hôte + utilisateur + base + table). Après
   un changement de schéma : changement de préfixe (recommandé, voir « Invalidation au déploiement »),
   redémarrage complet du service PHP (ne pas compter sur un simple *reload*), `Manager::clearColumnCache()`
   exécuté **dans le SAPI web** (en CLI, la mémoire APCu est distincte ; il ne vide que le préfixe configuré
