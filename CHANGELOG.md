@@ -5,6 +5,126 @@ Tous les changements notables de ce projet seront documentés dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-05
+
+### 🚀 Ajouté
+
+#### Cache des métadonnées par classe (toujours actif, transparent)
+
+- `Manager::__construct()` ne refait plus, à chaque `new`, la lecture par réflexion des attributs du
+  Manager et de son modèle (`#[DbFactory]`, `#[ClassName]`, `#[Table]`, `#[Field]`, `#[ID]`,
+  `#[Encrypted]`), l'instanciation du modèle et le contrôle des champs : ce travail est fait au
+  **premier** `new` de chaque classe dans le processus, puis son résultat (`dbFactoryName`, `className`,
+  `tableName`, `tableIdField`, `fields`, `_encryptedFields`) est réaffecté aux `new` suivants.
+- La **connexion** est toujours demandée à `ConnectionManager::get()` à chaque construction : aucun
+  objet de connexion n'est mis en cache (comportement inchangé après un `ConnectionManager::clear()`,
+  une reconnexion ou dans un processus forké).
+- Si l'initialisation lève une exception, rien n'est mis en cache (le `new` suivant la relève à nouveau).
+- Si une classe fille renseigne une de ces propriétés **avant** `parent::__construct()` avec une valeur
+  différente de celle de la première instance (par exemple une table choisie par instance),
+  l'initialisation complète est rejouée pour cette instance : le cache ne l'écrase jamais.
+- Nouvelle méthode **`Manager::clearMetadataCache()`** : vide ce cache et la liste des colonnes
+  mémorisée dans le processus (`fieldsList()`), utile aux tests et aux processus longs après un
+  changement de schéma.
+
+#### Cache APCu optionnel des colonnes (désactivé par défaut)
+
+- La lecture des colonnes dans `information_schema.columns` (`recordFields()`, utilisée par
+  `fieldExists()`, `fieldsList()`, …) peut être partagée entre les processus via APCu :
+  `Manager::enableColumnCache(int $ttl = 300, string $prefix = ''): bool`,
+  `Manager::disableColumnCache()`, `Manager::isColumnCacheEnabled()`, `Manager::clearColumnCache()`.
+- **Sans appel à `enableColumnCache()`, aucun appel APCu n'est fait** : comportement strictement
+  identique à la version précédente.
+- Clé = préfixe applicatif + hôte + utilisateur + base (de la configuration de la connexion) + table, chaque
+  partie étant encodée (un `|` ne peut pas se confondre avec le séparateur). L'utilisateur en fait partie car
+  `information_schema` ne renvoie que les colonnes qu'il peut voir. Seul un résultat non vide est stocké
+  (une table absente n'est pas mémorisée hors du processus).
+- Sans base configurée pour la connexion, le cache n'est pas utilisé (la lecture porte sur `DATABASE()`, que
+  la clé ne peut pas refléter). Un `USE` sur une connexion n'est pas compatible avec le cache.
+- `clearColumnCache()` ne retourne `true` que dans un SAPI web : en CLI (avec `apc.enable_cli=1`), il vide la
+  mémoire APCu du processus mais retourne `false`, le cache du serveur web n'étant pas vidé.
+- Repli silencieux : si APCu est absent ou désactivé (`apcu_enabled()` faux, cas par défaut en CLI),
+  `enableColumnCache()` retourne `false` et le cache reste désactivé.
+- `DbConnect` expose trois accesseurs en lecture : `host()`, `user()` et `database()`.
+- **Invalidation au déploiement** : le paquet ne détecte pas un changement de schéma. Passer à `enableColumnCache()` un
+  **préfixe unique par déploiement** (identifiant de build ou de déploiement, pas un simple numéro de version), lu sans coût à
+  chaque requête et qui change **après** la fin des migrations : les clés changent, aucune purge n'est à lancer (y compris depuis
+  un script de déploiement en CLI) et les anciennes entrées expirent avec le TTL. Ne pas combiner `ttl: 0` avec un préfixe qui
+  change à chaque déploiement.
+
+#### Erreurs SQL typées (`processid\manager\exception`)
+
+- **`QueryException`** (hérite de `RuntimeException`) : toute requête en échec, à la préparation ou à
+  l'exécution, avec PDO en `ERRMODE_WARNING` (réglage de `DbConnect` ; en `ERRMODE_EXCEPTION`, la `PDOException`
+  d'origine remonte). Non concernées : `encrypt_column()`, `decrypt_column()` et `create_encrypted_fields_sortable()`,
+  inchangées. Accesseurs `getSqlState()`, `getDriverCode()`, `getDriverMessage()` (texte complet du serveur) et
+  `getQuery()` (requête avec ses marqueurs, sans les valeurs liées). `getCode()` vaut toujours 0. Le message et
+  `errorTxt()` masquent les valeurs citées par le serveur (`Duplicate entry '***' for key …`, `Incorrect … value: '***'
+  …`). L'avertissement PHP que PDO émet en `ERRMODE_WARNING` contient toujours la valeur brute.
+- **`DuplicateKeyException`** (hérite de `QueryException`) : écriture refusée par un index unique (SQLSTATE `23000`
+  **et** code `1062` ; une colonne NOT NULL ou une clé étrangère donnent aussi `23000`, avec un autre code). Levée par
+  `persist()` (insertion et mise à jour), `updateBy()` / `QueryBuilder::update()` et `insertMultiple()`.
+- **`RecordNotFoundException`** (hérite d'`Exception`) : `findById()` sans ligne, message inchangé (« Aucun résultat
+  pour l'ID : … »). Une erreur SQL lève une `QueryException`, distincte de ce cas.
+- Toutes héritent d'`Exception` : un `catch (Exception)` existant les attrape comme avant.
+
+### 🐛 Corrigé
+
+- Erreur à l'exécution d'une requête (`persist()`, `updateBy()`, `deleteBy()`, `delete()`, `findBy()`, `countBy()`) :
+  le message était construit avec `PDO::errorInfo()`, l'état de la **connexion** (`00000`), au
+  lieu de l'erreur de la **requête** (`PDOStatement::errorInfo()`, ex. `23000` / `1062`). Un doublon ne pouvait pas
+  être distingué d'une autre erreur.
+- `findById()`, `findByIds()`, `findAll()` et `countAll()` ne contrôlaient pas l'exécution : une erreur SQL donnait
+  « Aucun résultat pour l'ID », une liste vide ou 0. Elles lèvent une `QueryException`.
+- `insertMultiple()` :
+  - un échec d'exécution annulait la transaction sans lever d'exception ;
+  - appelée dans une transaction ouverte par l'appelant, son `beginTransaction()` levait une `PDOException`
+    (« There is already an active transaction ») et l'annulation qui suivait défaisait le travail de l'appelant.
+    Elle s'exécute désormais dans la transaction de l'appelant, sans la valider ni l'annuler ;
+  - l'exception d'origine est relancée (avant : `new Exception($e->getMessage())`, type perdu).
+- `recordFields()` : une erreur SQL à la lecture des colonnes lève une `QueryException`. Avant : à l'exécution, la
+  liste des colonnes restait vide (contrôle sur la mauvaise variable) et l'erreur apparaissait plus loin sous la forme
+  « Le champ … n'existe pas » ; à la préparation (ex. connexion perdue), erreur fatale `E_USER_ERROR`.
+- `QueryBuilder` : un Manager de jointure ou de champ qui ne peut pas être construit (ex. lecture des colonnes en
+  échec) lève toujours `ManagerNotFoundException`, avec désormais l'erreur d'origine en `previous`.
+- Tests : espace de noms des classes de test `Orders` et `OrdersManager` (déclarées hors de
+  `processid\manager\unit\src`, donc introuvables).
+
+### 📋 Note de mise à jour
+
+- Aucune signature modifiée ; le gain du cache par classe est automatique. Seul le comportement en cas d'erreur SQL
+  change (ci-dessous) : les appelants qui attrapent `Exception` ne sont pas touchés.
+- Erreurs SQL, ce qui change pour l'appelant :
+  - `insertMultiple()` lève une exception en cas d'échec (avant : retour silencieux, rien d'inséré) ;
+  - une lecture en échec lève une `QueryException` au lieu de rendre une liste vide, 0 ou « Aucun résultat » ;
+  - le message porte le SQLSTATE, le code et le texte de l'erreur, au même format qu'avant (`Erreur dans
+    add():execute() - 23000 - 1062 - Duplicate entry '***' for key 'email' - INSERT …`), valeurs masquées ; il contient
+    toujours la requête (noms de tables et de colonnes) : ne pas le renvoyer tel quel à un client ;
+  - `persist(…, ignore: true)` sans ligne insérée lève toujours `Exception('Aucune ligne ajoutée')`.
+- Effet observable déjà connu (identique au cache statique des colonnes existant) : un changement de
+  schéma n'est vu qu'au processus suivant, ou après `Manager::clearMetadataCache()`.
+- Le modèle n'est plus instancié par le constructeur du Manager aux `new` suivants d'une même classe
+  (il ne servait qu'à la réflexion) : un constructeur de modèle à effet de bord n'est donc plus appelé
+  qu'au premier `new` du Manager dans le processus.
+- Cache APCu : il vit dans la mémoire partagée du processus maître PHP (php-fpm ou SAPI web) et est
+  partagé par toutes les applications de ce maître (d'où le préfixe et la clé hôte + utilisateur + base + table). Après
+  un changement de schéma : changement de préfixe (recommandé, voir « Invalidation au déploiement »),
+  redémarrage complet du service PHP (ne pas compter sur un simple *reload*), `Manager::clearColumnCache()`
+  exécuté **dans le SAPI web** (en CLI, la mémoire APCu est distincte ; il ne vide que le préfixe configuré
+  et que le serveur qui l'exécute), ou attente du TTL.
+- Livraison : les migrations doivent être compatibles avec la version précédente du code (ajouter une colonne
+  dans un déploiement, ne la supprimer, la renommer ou en changer le type que dans le suivant) et se terminer
+  **avant** le changement de préfixe. Un cache périmé n'est pas toujours visible : une colonne ajoutée est
+  ignorée sans erreur par les lectures et écritures par défaut (exception seulement si un modèle la déclare
+  avec `#[Field]`), une colonne supprimée ou renommée provoque des erreurs SQL, un type modifié des binds ou
+  des contrôles obsolètes.
+- Les processus CLI de longue durée (démons, workers) ne bénéficient pas du cache APCu (`apc.enable_cli=0` par
+  défaut) et gardent la liste des colonnes de leur processus : les redémarrer après une migration.
+
+#### composer.json
+
+- Version : `3.2.0` → `3.3.0`
+
 ## [3.2.0] - 2026-06-25
 
 ### 🚀 Ajouté

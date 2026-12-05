@@ -12,7 +12,10 @@
     use processid\manager\attributes\ID;
     use processid\manager\attributes\Table;
     use processid\manager\enum\QueryOperator;
+    use processid\manager\exception\DuplicateKeyException;
     use processid\manager\exception\ManagerNotFoundException;
+    use processid\manager\exception\QueryException;
+    use processid\manager\exception\RecordNotFoundException;
     use ReflectionClass;
     use RuntimeException;
     use Throwable;
@@ -58,10 +61,135 @@
         private array $_ta_request_tables = [];
         /** @var array La liste des champs est partagée entre toutes les classes qui héritent de la classe Manager (<table>Manager). */
         private static array $_fieldsList = [];
-        
+        /** @var string[] Propriétés renseignées par l'initialisation des attributs (_initAttributes()), mémorisées par le cache des métadonnées. */
+        private const METADATA_PROPERTIES = ['dbFactoryName', 'className', 'tableName', 'tableIdField', 'fields', '_encryptedFields'];
+        /** @var string Préfixe commun des clés APCu du cache des colonnes. */
+        private const COLUMN_CACHE_NAMESPACE = 'processid.manager.columns';
+        /**
+         * @var array<string, array{before: array<string, mixed>, after: array<string, mixed>}> Cache des métadonnées par classe
+         * de Manager (static::class) : état des propriétés avant et après l'initialisation des attributs.
+         */
+        private static array $_metadataCache = [];
+        /** @var bool Cache APCu des colonnes (information_schema) activé : désactivé par défaut. */
+        private static bool $_columnCacheEnabled = false;
+        /** @var int Durée de vie (secondes) des entrées du cache APCu des colonnes, 0 = sans expiration. */
+        private static int $_columnCacheTtl = 300;
+        /** @var string Préfixe applicatif des clés du cache APCu des colonnes. */
+        private static string $_columnCachePrefix = '';
+
+        /**
+         * Initialise le manager à partir de ses attributs de classe et de ceux de son modèle.
+         *
+         * L'état calculé (table, classe modèle, champs, champ id, champs chiffrés, factory) ne dépend que de la classe : il est
+         * calculé au premier `new` de la classe dans le processus puis réaffecté depuis un cache par classe aux suivants.
+         * La connexion est toujours demandée à ConnectionManager::get() (elle n'est jamais mise en cache).
+         * Si une instance arrive au constructeur avec un état différent de celui de la première (propriété renseignée par
+         * le constructeur d'une classe fille avant parent::__construct()), l'initialisation complète est rejouée.
+         *
+         * @throws Exception Voir _initAttributes().
+         */
         public function __construct()
         {
+            $before = $this->_metadataSnapshot();
+            $cached = self::$_metadataCache[static::class] ?? null;
+
+            if ($cached !== null && $cached['before'] === $before) {
+                foreach ($cached['after'] as $property => $value) {
+                    $this->$property = $value;
+                }
+                $this->_initDb();
+                return;
+            }
+
             $this->_initAttributes();
+
+            // Mémorisé seulement après une initialisation complète sans exception, et uniquement pour l'état de départ de la classe.
+            if ($cached === null) {
+                self::$_metadataCache[static::class] = ['before' => $before, 'after' => $this->_metadataSnapshot()];
+            }
+        }
+
+        /**
+         * Vide le cache des métadonnées par classe et la liste des colonnes des tables mémorisée dans le processus.
+         *
+         * Le `new` suivant de chaque Manager refait l'initialisation complète (réflexion, lecture des colonnes). Utile aux
+         * tests et aux processus longs après un changement de schéma. Le cache APCu des colonnes (s'il est activé) n'est pas
+         * concerné : voir clearColumnCache().
+         *
+         * @return void
+         */
+        public static function clearMetadataCache(): void
+        {
+            self::$_metadataCache = [];
+            self::$_fieldsList = [];
+        }
+
+        /**
+         * Active le cache APCu des colonnes des tables (lecture de information_schema.columns), partagé entre les processus.
+         *
+         * Désactivé par défaut. Sans APCu (extension absente ou apcu_enabled() faux, cas habituel en CLI), le cache reste
+         * désactivé et la méthode retourne false : le comportement est alors celui sans cache.
+         *
+         * @param int $ttl Durée de vie des entrées en secondes (0 = sans expiration, purge par clearColumnCache() ; à éviter avec un
+         * préfixe qui change à chaque déploiement : les entrées des anciens préfixes ne seraient jamais libérées).
+         * @param string $prefix Préfixe des clés, pour distinguer plusieurs applications partageant le même APCu et pour invalider le
+         * cache au déploiement : le faire changer à chaque déploiement, après les migrations (voir README).
+         *
+         * @return bool true si le cache est actif.
+         */
+        public static function enableColumnCache(int $ttl = 300, string $prefix = ''): bool
+        {
+            if (!function_exists('apcu_enabled') || !apcu_enabled()) {
+                self::$_columnCacheEnabled = false;
+                return false;
+            }
+
+            self::$_columnCacheTtl = max(0, $ttl);
+            self::$_columnCachePrefix = $prefix;
+            self::$_columnCacheEnabled = true;
+
+            return true;
+        }
+
+        /**
+         * Désactive le cache APCu des colonnes (les entrées déjà stockées ne sont pas supprimées : voir clearColumnCache()).
+         *
+         * @return void
+         */
+        public static function disableColumnCache(): void
+        {
+            self::$_columnCacheEnabled = false;
+        }
+
+        /**
+         * Indique si le cache APCu des colonnes est actif.
+         *
+         * @return bool
+         */
+        public static function isColumnCacheEnabled(): bool
+        {
+            return self::$_columnCacheEnabled;
+        }
+
+        /**
+         * Supprime de APCu les entrées du cache des colonnes portant le préfixe configuré (par exemple après un changement
+         * de schéma). La liste des colonnes mémorisée dans le processus courant n'est pas concernée : voir clearMetadataCache().
+         *
+         * En CLI (avec apc.enable_cli=1), la mémoire APCu est propre au processus : ses entrées sont supprimées, mais le cache
+         * du serveur web n'est pas vidé, d'où le retour false.
+         *
+         * @return bool true si les entrées ont été supprimées dans un SAPI web ; false si APCu n'est pas disponible ou en CLI.
+         */
+        public static function clearColumnCache(): bool
+        {
+            if (!function_exists('apcu_enabled') || !apcu_enabled() || !class_exists('APCUIterator')) {
+                return false;
+            }
+
+            $pattern = '/^' . preg_quote(self::COLUMN_CACHE_NAMESPACE . '|' . rawurlencode(self::$_columnCachePrefix) . '|', '/') . '/';
+            apcu_delete(new \APCUIterator($pattern, APC_ITER_KEY));
+
+            return !in_array(PHP_SAPI, ['cli', 'phpdbg'], true);
         }
         
         /**
@@ -189,7 +317,9 @@
          *
          * @return object
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si un champ demandé n'existe pas.
+         * @throws RecordNotFoundException Si aucune ligne ne porte cet identifiant.
          */
         public function findById(int $id, string|array $fields = '*', null|DbConnect|string $connexion = null): object
         {
@@ -198,18 +328,19 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    $this->setErrorTxt('Erreur dans findById():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql . ' - :id=' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('findById():prepare()', $sql, ' - :id=' . $id);
                 }
                 
                 $stmt->bindValue(':' . $this->tableIdField(), $id, PDO::PARAM_INT);
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findById():execute()', $stmt, $sql, ' - :id=' . $id);
+                }
                 
                 if ($result = $stmt->fetch(PDO::FETCH_ASSOC)) {
                     
                     return $this->fetchOne($result);
                 } else {
-                    throw new Exception('Aucun résultat pour l\'ID : ' . $id . ' dans la table : ' . $this->tableName());
+                    throw new RecordNotFoundException('Aucun résultat pour l\'ID : ' . $id . ' dans la table : ' . $this->tableName());
                 }
             });
         }
@@ -223,7 +354,8 @@
          *
          * @return array
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si le tableau des IDs est vide ou si un champ demandé n'existe pas.
          */
         public function findByIds(array $taIds, string|array $fields = '*', null|DbConnect|string $connexion = null): array
         {
@@ -237,10 +369,12 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans findByIds():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('findByIds():prepare()', $sql);
                 }
                 
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findByIds():execute()', $stmt, $sql);
+                }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC));
             });
@@ -256,7 +390,8 @@
          * @return object[]
          *
          * @throws Exception Si la classe spécifiée n'existe pas.
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function findBy(array $arg = array(), ?string $classname = null, null|DbConnect|string $connexion = null): array
         {
@@ -278,15 +413,13 @@
                 $this->setDebugTxt($request, true);
                 
                 if (false === ($stmt = $this->db->pdo()->prepare($request))) {
-                    $this->setErrorTxt('Erreur dans search():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('search():prepare()', $request);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans search():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('search():execute()', $stmt, $request);
                 }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC), $classname);
@@ -301,7 +434,8 @@
          *
          * @return int
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function countBy(array $arg = array(), null|DbConnect|string $connexion = null): int
         {
@@ -311,15 +445,13 @@
                 $this->setDebugTxt($request, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($request)) {
-                    $this->setErrorTxt('Erreur dans countBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('countBy():prepare()', $request);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans countBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('countBy():execute()', $stmt, $request);
                 }
                 
                 return (int)$stmt->fetchColumn();
@@ -336,7 +468,9 @@
          *
          * @return int
          *
-         * @throws Exception
+         * @throws DuplicateKeyException Si un index unique refuse l'écriture.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function updateBy(array $arg, array $dataUpdate, null|DbConnect|string $connexion = null): int
         {
@@ -374,8 +508,7 @@
                 
                 $this->setDebugTxt($requestUpdate, true);
                 if (false === $stmt = $this->db->pdo()->prepare($requestUpdate)) {
-                    $this->setErrorTxt('Erreur dans updateBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestUpdate);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('updateBy():prepare()', $requestUpdate);
                 }
                 
                 $this->_bindParamsStmt($stmt);
@@ -384,8 +517,7 @@
                 }
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans updateBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestUpdate);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('updateBy():execute()', $stmt, $requestUpdate);
                 }
                 
                 return $stmt->rowCount();
@@ -399,7 +531,8 @@
          * @param DbConnect|string|null $connexion
          *
          * @return int
-         * @throws Exception
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws ManagerNotFoundException Si une table citée dans la recherche n'a pas de Manager.
          */
         public function deleteBy(array $arg, null|DbConnect|string $connexion = null): int
         {
@@ -430,15 +563,13 @@
                 
                 // Préparer la requête
                 if (false === $stmt = $this->db->pdo()->prepare($requestDelete)) {
-                    $this->setErrorTxt('Erreur dans deleteBy():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestDelete);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('deleteBy():prepare()', $requestDelete);
                 }
                 
                 $this->_bindParamsStmt($stmt);
                 // Exécuter la requête
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans deleteBy():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requestDelete);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('deleteBy():execute()', $stmt, $requestDelete);
                 }
                 
                 return $stmt->rowCount();
@@ -455,7 +586,7 @@
          * @return array tableau associatif des éléments trouvés.
          *
          * @throws Exception Si le champ spécifié n'existe pas.
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function findAll(string|array $fields = '*', array $sort = [], null|DbConnect|string $connexion = null): array
         {
@@ -475,9 +606,11 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans findAll():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('findAll():prepare()', $sql);
                 }
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('findAll():execute()', $stmt, $sql);
+                }
                 
                 return $this->fetchAll($stmt->fetchAll(PDO::FETCH_ASSOC));
             });
@@ -490,7 +623,7 @@
          *
          * @return int
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function countAll(null|DbConnect|string $connexion = null): int
         {
@@ -499,9 +632,11 @@
                 $this->setDebugTxt($sql, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                    throw new Exception('Erreur dans countAll():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                    throw $this->_prepareError('countAll():prepare()', $sql);
                 }
-                $stmt->execute();
+                if (false === $stmt->execute()) {
+                    throw $this->_executeError('countAll():execute()', $stmt, $sql);
+                }
                 
                 return (int)$stmt->fetchColumn();
             });
@@ -517,7 +652,9 @@
          *
          * @return object
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws DuplicateKeyException Si un index unique refuse l'écriture.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
+         * @throws Exception Si $ignore est vrai et qu'aucune ligne n'est ajoutée.
          */
         public function persist(object $object, array|string $fields = '', bool $ignore = false, null|DbConnect|string $connexion = null): object
         {
@@ -535,12 +672,17 @@
         /**
          * Insertion multiple de models
          *
+         * Dans une transaction ouverte par l'appelant, la requête s'y exécute sans la valider ni l'annuler ; sinon, elle
+         * s'exécute dans une transaction propre, annulée en cas d'échec.
+         *
          * @param array $models
          * @param bool $ignore
          * @param DbConnect|string|null $connexion
          *
          * @return void
-         * @throws Exception
+         * @throws DuplicateKeyException Si un index unique refuse une ligne (aucune ligne n'est insérée sur une table
+         * transactionnelle).
+         * @throws QueryException Si la requête échoue.
          */
         public function insertMultiple(array $models, bool $ignore = false, null|DbConnect|string $connexion = null): void
         {
@@ -588,20 +730,31 @@
                     }
                     $this->setDebugTxt($sql, true);
                     
+                    // Transaction propre seulement si l'appelant n'en a pas ouvert : sinon son travail resterait à sa charge.
+                    $pdo = $this->db->pdo();
+                    $ownTransaction = !$pdo->inTransaction();
+                    if ($ownTransaction && false === $pdo->beginTransaction()) {
+                        throw $this->_prepareError('insertMultiple():beginTransaction()', $sql);
+                    }
                     try {
-                        $this->db->pdo()->beginTransaction();
-                        if (false === $stmt = $this->db->pdo()->prepare($sql)) {
-                            throw new Exception('Erreur dans insertMultiple():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $sql);
+                        if (false === $stmt = $pdo->prepare($sql)) {
+                            throw $this->_prepareError('insertMultiple():prepare()', $sql);
                         }
-                        $result = $stmt->execute($params);
-                        if ($result) {
-                            $this->db->pdo()->commit(); // Valider la transaction
-                        } else {
-                            $this->db->pdo()->rollBack(); // Annuler en cas d'échec
+                        if (false === $stmt->execute($params)) {
+                            throw $this->_executeError('insertMultiple():execute()', $stmt, $sql);
                         }
-                    } catch (Exception $e) {
-                        $this->db->pdo()->rollBack(); // Annuler en cas d'échec
-                        throw new Exception($e->getMessage());
+                        if ($ownTransaction && false === $pdo->commit()) {
+                            throw $this->_prepareError('insertMultiple():commit()', $sql);
+                        }
+                    } catch (Throwable $e) {
+                        if ($ownTransaction) {
+                            try {
+                                $pdo->rollBack();
+                            } catch (Throwable) {
+                                // L'erreur d'origine prime sur celle de l'annulation (ex. aucune transaction active).
+                            }
+                        }
+                        throw $e;
                     }
                 }
             });
@@ -615,7 +768,7 @@
          *
          * @return void
          *
-         * @throws Exception Si une erreur survient lors de la préparation ou de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue.
          */
         public function delete(int $id, null|DbConnect|string $connexion = null): void
         {
@@ -624,16 +777,14 @@
                 $this->setDebugTxt($requete, true);
                 
                 if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                    $this->setErrorTxt('Erreur dans delete():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - ID:' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_prepareError('delete():prepare()', $requete, ' - ID:' . $id);
                 }
                 
                 $stmt->bindValue(':' . $this->tableIdField(), $id, PDO::PARAM_INT);
                 $this->setDebugTxt('bind:' . $this->tableIdField() . ' = ' . $id . ' (INTEGER');
                 
                 if (false === $stmt->execute()) {
-                    $this->setErrorTxt('Erreur dans delete():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - ID:' . $id);
-                    throw new Exception($this->errorTxt());
+                    throw $this->_executeError('delete():execute()', $stmt, $requete, ' - ID:' . $id);
                 }
             });
         }
@@ -1018,22 +1169,44 @@
             $requete .= ' FROM information_schema.columns';
             $requete .= ' WHERE table_name=:tableName';
             $requete .= ' AND table_schema=DATABASE()';
-            
-            $query = $this->db->pdo()->prepare($requete);
-            if ($query === false) {
-                trigger_error('Erreur dans recordFields():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete, E_USER_ERROR);
+
+            // Cache APCu des colonnes (désactivé par défaut : $cacheKey vaut alors null et APCu n'est pas sollicité).
+            $cacheKey = $this->_columnCacheKey();
+            $rows = null;
+            if ($cacheKey !== null) {
+                $cached = apcu_fetch($cacheKey, $success);
+                if ($success && is_array($cached)) {
+                    $rows = $cached;
+                }
             }
-            
-            $query->bindValue(':tableName', $this->tableName(), PDO::PARAM_STR);
-            
-            $query->execute();
-            if ($query === false) {
-                trigger_error('Erreur dans recordFields():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete, E_USER_ERROR);
+
+            if ($rows === null) {
+                $query = $this->db->pdo()->prepare($requete);
+                if ($query === false) {
+                    throw $this->_prepareError('recordFields():prepare()', $requete);
+                }
+
+                $query->bindValue(':tableName', $this->tableName(), PDO::PARAM_STR);
+
+                $executed = $query->execute();
+                if ($executed === false) {
+                    throw $this->_executeError('recordFields():execute()', $query, $requete);
+                }
+
+                $rows = [];
+                while ($results = $query->fetch(PDO::FETCH_ASSOC)) {
+                    $rows[] = $results;
+                }
+
+                // Seul un résultat non vide est partagé (une table absente n'est pas mémorisée hors du processus).
+                if ($cacheKey !== null && $rows !== []) {
+                    apcu_store($cacheKey, $rows, self::$_columnCacheTtl);
+                }
             }
-            
+
             self::$_fieldsList[$this->tableName()] = [];
-            
-            while ($results = $query->fetch(PDO::FETCH_ASSOC)) {
+
+            foreach ($rows as $results) {
                 self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']] = [];
                 self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Field'] = $results['COLUMN_NAME'];                                         // Nom du champ
                 self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Type'] = strtolower($results['DATA_TYPE']);                                // Type de champs (bigint, varchar, int, date, decimal, ...)
@@ -1087,6 +1260,42 @@
         }
         
         /**
+         * Exception d'une préparation (ou d'une opération sur la connexion) en échec, gardée aussi dans errorTxt().
+         *
+         * @param string $context Méthode en échec (ex. « add():prepare() »).
+         * @param string $query
+         * @param string $detail Texte ajouté à la fin du message.
+         *
+         * @return QueryException
+         */
+        private function _prepareError(string $context, string $query, string $detail = ''): QueryException
+        {
+            $e = QueryException::fromConnection($context, $this->db->pdo(), $query, $detail);
+            $this->setErrorTxt($e->getMessage());
+            
+            return $e;
+        }
+        
+        /**
+         * Exception d'une exécution en échec, lue sur la requête (DuplicateKeyException pour un doublon), gardée aussi dans
+         * errorTxt().
+         *
+         * @param string $context Méthode en échec (ex. « add():execute() »).
+         * @param PDOStatement $stmt
+         * @param string $query
+         * @param string $detail Texte ajouté à la fin du message.
+         *
+         * @return QueryException
+         */
+        private function _executeError(string $context, PDOStatement $stmt, string $query, string $detail = ''): QueryException
+        {
+            $e = QueryException::fromStatement($context, $stmt, $this->db->pdo(), $query, $detail);
+            $this->setErrorTxt($e->getMessage());
+            
+            return $e;
+        }
+        
+        /**
          * Initialisation de la connexion à la base de données.
          *
          * @return void
@@ -1097,6 +1306,63 @@
         private function _initDb(): void
         {
             $this->db = ConnectionManager::get($this->dbFactoryName);
+        }
+
+        /**
+         * Photographie des propriétés renseignées par l'initialisation des attributs.
+         * Une propriété typée non initialisée (tableName, tableIdField) est absente du tableau ; les propriétés nullables
+         * (dbFactoryName, className) ont une valeur par défaut et y figurent toujours, y compris à null.
+         *
+         * @return array<string, mixed>
+         */
+        private function _metadataSnapshot(): array
+        {
+            $snapshot = [];
+            foreach (self::METADATA_PROPERTIES as $property) {
+                if (isset($this->$property) || $property === 'dbFactoryName' || $property === 'className') {
+                    $snapshot[$property] = $this->$property;
+                }
+            }
+
+            return $snapshot;
+        }
+
+        /**
+         * Clé APCu des colonnes de la table du manager, ou null si le cache des colonnes est désactivé ou si la connexion n'a
+         * pas de base configurée (la lecture porte sur DATABASE(), que la clé ne pourrait pas refléter).
+         *
+         * @return string|null
+         */
+        private function _columnCacheKey(): ?string
+        {
+            if (!self::$_columnCacheEnabled) {
+                return null;
+            }
+
+            $database = (string)$this->db->database();
+            if ($database === '') {
+                return null;
+            }
+
+            return self::columnCacheKey(self::$_columnCachePrefix, (string)$this->db->host(), (string)$this->db->user(), $database, $this->tableName());
+        }
+
+        /**
+         * Construit une clé du cache APCu des colonnes : préfixe applicatif + hôte + utilisateur + base + table. L'utilisateur
+         * en fait partie car information_schema ne renvoie que les colonnes qu'il peut voir. Chaque partie est encodée
+         * (rawurlencode) : un « | » dans une partie ne peut pas se confondre avec le séparateur.
+         *
+         * @param string $prefix
+         * @param string $host
+         * @param string $user
+         * @param string $database
+         * @param string $table
+         *
+         * @return string
+         */
+        private static function columnCacheKey(string $prefix, string $host, string $user, string $database, string $table): string
+        {
+            return self::COLUMN_CACHE_NAMESPACE . '|' . implode('|', array_map('rawurlencode', [$prefix, $host, $user, $database, $table]));
         }
         
         /**
@@ -1711,8 +1977,8 @@
          *
          * @return object Instance du modèle sauvegardé avec l'ID de la ligne.
          *
-         * @throws Exception Si une erreur survient lors de la préparation.
-         * @throws Exception Si une erreur survient lors de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue (DuplicateKeyException pour un doublon).
+         * @throws Exception Si $ignore est vrai et qu'aucune ligne n'est ajoutée.
          */
         protected function _add(object $object, bool $ignore = false): object
         {
@@ -1737,8 +2003,7 @@
             $this->setDebugTxt($requete, true);
             
             if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                $this->setErrorTxt('Erreur dans add():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_prepareError('add():prepare()', $requete);
             }
             
             // Boucle sur les champs renseignés pour les bind
@@ -1747,8 +2012,7 @@
             }
             
             if (false === $stmt->execute()) {
-                $this->setErrorTxt('Erreur dans add():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_executeError('add():execute()', $stmt, $requete);
             }
             
             if ($ignore && !$stmt->rowCount()) {
@@ -1768,8 +2032,7 @@
          *
          * @return mixed
          *
-         * @throws Exception Si une erreur survient lors de la préparation.
-         * @throws Exception Si une erreur survient lors de l'exécution de la requête.
+         * @throws QueryException Si la préparation ou l'exécution de la requête échoue (DuplicateKeyException pour un doublon).
          */
         protected function _update(object $object, string|array $taFieldsUpdate = ''): object
         {
@@ -1807,8 +2070,7 @@
             $this->setDebugTxt($requete, true);
             
             if (false === $stmt = $this->db->pdo()->prepare($requete)) {
-                $this->setErrorTxt('Erreur dans update():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_prepareError('update():prepare()', $requete);
             }
             
             // Boucle sur les champs renseignés pour les bind
@@ -1822,8 +2084,7 @@
             $this->setDebugTxt('bind:' . $this->tableIdField() . ' = ' . $object->$field() . ' (INTEGER)');
 
             if (false === $stmt->execute()) {
-                $this->setErrorTxt('Erreur dans update():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
-                throw new Exception($this->errorTxt());
+                throw $this->_executeError('update():execute()', $stmt, $requete);
             }
             
             return $object;

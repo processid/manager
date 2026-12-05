@@ -1,6 +1,6 @@
 <?php
     
-    namespace include\common\lib\vendor\processid\manager\unit\src;
+    namespace processid\manager\unit\src;
     
     use processid\manager\attributes\Field;
     use processid\manager\attributes\ID;

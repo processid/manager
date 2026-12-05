@@ -273,6 +273,45 @@ $this->countAll();
 ## Débogage
 `$this->debugTxt()` contient la dernière requête et les éventuelles valeurs des binds.
 
+## Erreurs
+Une requête en échec, à la préparation ou à l'exécution, lève une `processid\manager\exception\QueryException` (héritée de `RuntimeException`), dont le message est aussi gardé dans `errorTxt()`. Condition : PDO en `ERRMODE_WARNING`, réglage de `DbConnect` (en `ERRMODE_EXCEPTION`, la `PDOException` d'origine remonte) ; `encrypt_column()`, `decrypt_column()` et `create_encrypted_fields_sortable()` ne sont pas concernées. Elle porte l'erreur de la requête : `getSqlState()`, `getDriverCode()`, `getDriverMessage()` et `getQuery()` ; `getCode()` vaut 0.
+- `DuplicateKeyException` (héritée de `QueryException`) : écriture refusée par un index unique (SQLSTATE `23000` et code `1062`), levée par `persist()`, `updateBy()` et `insertMultiple()`.
+- `RecordNotFoundException` : `findById()` sans ligne.
+```php
+try {
+    $manager->persist($commande);
+} catch (DuplicateKeyException) {
+    // valeur déjà prise : nouvel essai avec une autre valeur
+}
+```
+Le message masque les valeurs citées par le serveur (`Duplicate entry '***' for key …`) ; le texte complet reste dans `getDriverMessage()`, et l'avertissement PHP émis par PDO (`ERRMODE_WARNING`) le contient aussi. Le message contient la requête : le journaliser, ne pas le renvoyer tel quel à un client.
+`insertMultiple()` appelée dans une transaction ouverte s'y exécute sans la valider ni l'annuler ; sinon elle utilise sa propre transaction, annulée en cas d'échec.
+
+## Caches des métadonnées
+
+### Cache par classe (automatique)
+Les métadonnées d'un Manager (attributs de classe, `#[Field]`, `#[ID]` et `#[Encrypted]` du modèle) sont calculées au premier `new` de chaque classe dans le processus, puis réutilisées. La connexion n'est jamais mise en cache.
+Comme la liste des colonnes, elles sont figées pour la durée du processus. Dans un processus long (démon, worker), un script de migration ou des tests, après un changement de schéma :
+```php
+Manager::clearMetadataCache(); // vide le cache par classe et la liste des colonnes du processus
+```
+
+### Cache APCu des colonnes (optionnel)
+Sans cache, la structure de chaque table utilisée est relue dans `information_schema` à chaque requête HTTP. Le cache APCu la partage entre les requêtes. Il s'active au démarrage de l'application :
+```php
+// Retourne false si APCu est indisponible (cas par défaut en CLI) : le comportement est alors celui sans cache.
+Manager::enableColumnCache(ttl: 300, prefix: 'mon_application-' . $deploymentId);
+```
+- Clé : préfixe + hôte + utilisateur + base + table. Sans base configurée pour la connexion, le cache n'est pas utilisé ; un `USE` sur une connexion n'est pas compatible avec le cache.
+- `Manager::clearColumnCache()` vide les entrées du préfixe courant, uniquement sur le serveur qui l'exécute. En CLI, la mémoire APCu est distincte de celle du serveur web : la méthode retourne alors `false`.
+- `Manager::disableColumnCache()` désactive le cache, `Manager::isColumnCacheEnabled()` indique s'il est actif.
+
+#### Invalidation au déploiement
+Le cache ne détecte pas les changements de schéma. Utiliser un **préfixe unique par déploiement** (SHA, horodatage) qui change **après** les migrations : les anciennes entrées ne sont plus lues et expirent avec le TTL (ne pas utiliser `ttl: 0`).
+- Migration jouée hors déploiement : changer le préfixe ou attendre le TTL.
+- Ne supprimer, renommer ou changer le type d'une colonne qu'au déploiement suivant : l'ancien code sert encore du trafic pendant la bascule.
+- Script de migration exécuté avec le cache actif : appeler `Manager::clearMetadataCache()` et `Manager::clearColumnCache()` après un `ALTER TABLE`.
+
 ## QueryBuilder
 
 La classe QueryBuilder permet de construire des arguments de requêtes complexes pour les fonctions findBy, countBy, updateBy et deleteBy d'un

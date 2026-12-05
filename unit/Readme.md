@@ -34,3 +34,12 @@ Exemple : "\processid\manager\unit\config\DbConfiguration.json"
   - Run the command ' sh run.sh'
 
 The test will work on new, specific data. 
+
+# Database privileges
+The user of the test database must be allowed to create, alter and drop tables (the tests create the tables of
+`config/test.sql`, and ManagerCacheTest creates, alters and drops the table `cache_probe_tests`).
+
+# APCu
+The APCu column cache tests (ManagerCacheTest) are skipped when APCu is not enabled in the process.
+`sh run.sh` cannot pass PHP options: to run them, enable APCu explicitly in CLI from the root of the host project:
+`php -d apc.enable_cli=1 vendor/bin/phpunit --exclude-group=legacy vendor/processid/manager/unit/`
