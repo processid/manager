@@ -136,6 +136,37 @@ $taClients = $clientsManager->search($arg);
 ```
 
 
+## Cache APCu des colonnes (optionnel)
+
+Le Manager lit la structure de chaque table utilisée dans `information_schema.columns`, une fois par table et par processus, donc à chaque requête HTTP. Depuis la version 2.3.0, un cache APCu peut partager cette lecture entre les requêtes.
+Il est désactivé par défaut : sans appel à `enableColumnCache()`, APCu n'est pas sollicité et le comportement est inchangé.
+
+### Activation au démarrage
+Activer le cache une fois, au démarrage de l'application, avant le premier accès aux tables :
+```php
+// Retourne false si APCu est indisponible (cas par défaut en CLI) : le comportement est alors celui sans cache.
+\processid\manager\Manager::enableColumnCache(300, 'mon_application-' . $deploymentId);
+```
+- Premier paramètre : durée de vie des entrées, en secondes (300 par défaut). Garder une durée **finie** : avec `0` (sans expiration), les entrées des anciens préfixes ne seraient jamais libérées.
+- Second paramètre : préfixe des clés (voir « Invalidation au déploiement »).
+- Clé : préfixe + hôte + utilisateur + base + table. La mémoire APCu est partagée par toutes les applications d'un même serveur PHP (php-fpm), d'où le préfixe et ces éléments de clé.
+- Sans base configurée pour la connexion (`database`), le cache n'est pas utilisé ; un `USE` sur une connexion n'est pas compatible avec le cache.
+- Seule une liste de colonnes non vide est stockée : une table absente n'est pas mémorisée.
+- `Manager::disableColumnCache()` désactive le cache, `Manager::isColumnCacheEnabled()` indique s'il est actif.
+
+### Invalidation au déploiement
+Le cache ne détecte pas les changements de schéma. Utiliser un **préfixe unique par déploiement** (identifiant de build ou de déploiement, SHA, horodatage, pas un simple numéro de version), lu sans coût à chaque requête et qui change **après la fin des migrations** : les anciennes entrées ne sont plus lues et expirent avec leur durée de vie. Aucune purge n'est à lancer.
+- Migration jouée hors déploiement : changer le préfixe, ou attendre la durée de vie.
+- Ne supprimer, renommer ou changer le type d'une colonne qu'au déploiement suivant : l'ancien code sert encore du trafic pendant la bascule.
+- Un cache périmé n'est pas toujours visible : une colonne ajoutée est ignorée sans erreur par `add()` et `update()`, une colonne supprimée ou renommée provoque des erreurs SQL.
+
+### CLI et `clearColumnCache()`
+- APCu est désactivé par défaut en CLI (`apc.enable_cli=0`) : dans les scripts et les tâches planifiées, `enableColumnCache()` retourne `false` et les colonnes sont lues dans `information_schema`, comme sans cache.
+- Avec `apc.enable_cli=1`, la mémoire APCu d'un processus CLI lui est propre : elle n'est partagée ni avec le serveur web ni avec les autres scripts.
+- `Manager::clearColumnCache()` supprime les entrées du préfixe configuré, uniquement dans la mémoire APCu du processus qui l'exécute. Pour vider le cache du serveur web, il faut l'appeler **depuis le serveur web** ; en CLI, il retourne `false`. La liste des colonnes déjà lue par le processus courant n'est pas concernée.
+- Après un changement de schéma, les autres moyens d'invalider le cache sont le changement de préfixe (recommandé) et le redémarrage complet du service PHP (un simple *reload* ne suffit pas toujours).
+
+
 ## Débogage
 Il est possible d'activer ou de désactiver le débogage avec `$this->setDebug(TRUE | FALSE)`.
 Quand il est actif, `$this->debugTxt()` contient la dernière requête et les éventuelles valeurs des binds.
