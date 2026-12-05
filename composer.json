@@ -3,7 +3,7 @@
     "description": "Database management",
     "version": "2.2.2",
     "require": {
-        "php": ">=5.4",
+        "php": ">=7.2",
         "processid/encrypt": "1.*",
         "processid/traits": "1.*",
         "ext-pdo": "*"
