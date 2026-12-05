@@ -131,6 +131,12 @@ abstract class Manager {
     // La liste des champs est partagée entre toutes les classes qui héritent de la classe Manager (<table>Manager)
     private static $_fieldsList = array();
 
+    // Cache APCu optionnel des colonnes (information_schema.columns), partagé entre les processus : désactivé par défaut
+    private const COLUMN_CACHE_NAMESPACE = 'processid.manager.columns'; // Préfixe commun des clés APCu
+    private static $_columnCacheEnabled = false;
+    private static $_columnCacheTtl = 300; // Durée de vie des entrées en secondes, 0 = sans expiration
+    private static $_columnCachePrefix = ''; // Préfixe applicatif des clés
+
     public function setDb(\processid\manager\DbConnect $db) {
         $this->db = $db;
     }
@@ -163,7 +169,68 @@ abstract class Manager {
         if (strlen($this->debugTxt)) { $this->debugTxt .= "\n"; }
         $this->debugTxt .= $texte;
     }
-    
+
+    /**
+     * Active le cache APCu des colonnes des tables (lecture de information_schema.columns), partagé entre les processus.
+     *
+     * Désactivé par défaut. Sans APCu (extension absente ou apcu_enabled() faux, cas habituel en CLI), le cache reste
+     * désactivé et la méthode retourne false : le comportement est alors celui sans cache.
+     *
+     * @param int $ttl Durée de vie des entrées en secondes (0 = sans expiration, purge par clearColumnCache() ; à éviter avec un
+     * préfixe qui change à chaque déploiement : les entrées des anciens préfixes ne seraient jamais libérées).
+     * @param string $prefix Préfixe des clés, pour distinguer plusieurs applications partageant le même APCu et pour invalider le
+     * cache au déploiement : le faire changer à chaque déploiement, après les migrations (voir README).
+     * @return bool true si le cache est actif.
+     */
+    public static function enableColumnCache($ttl = 300, $prefix = '') {
+        if (!function_exists('apcu_enabled') || !apcu_enabled()) {
+            self::$_columnCacheEnabled = false;
+            return false;
+        }
+
+        self::$_columnCacheTtl = max(0, (int) $ttl);
+        self::$_columnCachePrefix = (string) $prefix;
+        self::$_columnCacheEnabled = true;
+
+        return true;
+    }
+
+    /**
+     * Désactive le cache APCu des colonnes (les entrées déjà stockées ne sont pas supprimées : voir clearColumnCache()).
+     */
+    public static function disableColumnCache() {
+        self::$_columnCacheEnabled = false;
+    }
+
+    /**
+     * Indique si le cache APCu des colonnes est actif.
+     *
+     * @return bool
+     */
+    public static function isColumnCacheEnabled() {
+        return self::$_columnCacheEnabled;
+    }
+
+    /**
+     * Supprime de APCu les entrées du cache des colonnes portant le préfixe configuré (par exemple après un changement
+     * de schéma). La liste des colonnes déjà lue par le processus courant (fieldsList()) n'est pas concernée.
+     *
+     * En CLI (avec apc.enable_cli=1), la mémoire APCu est propre au processus : ses entrées sont supprimées, mais le cache
+     * du serveur web n'est pas vidé, d'où le retour false.
+     *
+     * @return bool true si les entrées ont été supprimées dans un SAPI web ; false si APCu n'est pas disponible ou en CLI.
+     */
+    public static function clearColumnCache() {
+        if (!function_exists('apcu_enabled') || !apcu_enabled() || !class_exists('APCUIterator')) {
+            return false;
+        }
+
+        $pattern = '/^' . preg_quote(self::COLUMN_CACHE_NAMESPACE . '|' . rawurlencode(self::$_columnCachePrefix) . '|', '/') . '/';
+        apcu_delete(new \APCUIterator($pattern, APC_ITER_KEY));
+
+        return !in_array(PHP_SAPI, array('cli', 'phpdbg'), true);
+    }
+
     function fieldsList() {
         if (!isset(self::$_fieldsList[$this->tableName()]) || !is_array(self::$_fieldsList[$this->tableName()])) {
             $this->recordFields();
@@ -243,22 +310,44 @@ abstract class Manager {
         $requete .= ' WHERE table_name=:tableName';
         $requete .= ' AND table_schema=DATABASE()';
 
-        $query = $this->db->pdo()->prepare($requete);
-        if ($query === false) {
-            trigger_error('Erreur dans recordFields():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
-            return false;
+        // Cache APCu des colonnes (désactivé par défaut : $cacheKey vaut alors null et APCu n'est pas sollicité)
+        $cacheKey = $this->_columnCacheKey();
+        $rows = null;
+        if ($cacheKey !== null) {
+            $cached = apcu_fetch($cacheKey, $success);
+            if ($success && is_array($cached)) {
+                $rows = $cached;
+            }
         }
 
-        $query->bindValue(':tableName', $this->tableName(), \PDO::PARAM_STR);
+        if ($rows === null) {
+            $query = $this->db->pdo()->prepare($requete);
+            if ($query === false) {
+                trigger_error('Erreur dans recordFields():prepare() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
+                return false;
+            }
 
-        if ($query->execute() === false) {
-            trigger_error('Erreur dans recordFields():execute() - ' . self::errorInfoText($query->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
-            return false;
+            $query->bindValue(':tableName', $this->tableName(), \PDO::PARAM_STR);
+
+            if ($query->execute() === false) {
+                trigger_error('Erreur dans recordFields():execute() - ' . self::errorInfoText($query->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
+                return false;
+            }
+
+            $rows = array();
+            while ($results = $query->fetch(\PDO::FETCH_ASSOC)) {
+                $rows[] = $results;
+            }
+
+            // Seul un résultat non vide est partagé (une table absente n'est pas mémorisée hors du processus)
+            if ($cacheKey !== null && count($rows)) {
+                apcu_store($cacheKey, $rows, self::$_columnCacheTtl);
+            }
         }
 
         self::$_fieldsList[$this->tableName()] = array();
 
-        while ($results = $query->fetch(\PDO::FETCH_ASSOC)) {
+        foreach ($rows as $results) {
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']] = array();
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Field'] = $results['COLUMN_NAME'];                                         // Nom du champ
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Type'] = strtolower($results['DATA_TYPE']);                                // Type de champs (bigint, varchar, int, date, decimal, ...)
@@ -279,6 +368,36 @@ abstract class Manager {
                 self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['auto_increment'] = true;
             }
         }
+    }
+
+    /**
+     * Clé APCu des colonnes de la table du manager, ou null si le cache des colonnes est désactivé ou si la connexion n'a
+     * pas de base configurée (la lecture porte sur DATABASE(), que la clé ne pourrait pas refléter).
+     *
+     * @return string|null
+     */
+    private function _columnCacheKey() {
+        if (!self::$_columnCacheEnabled) {
+            return null;
+        }
+
+        $database = (string) $this->db->database();
+        if ($database === '') {
+            return null;
+        }
+
+        return self::columnCacheKey(self::$_columnCachePrefix, (string) $this->db->host(), (string) $this->db->user(), $database, (string) $this->tableName());
+    }
+
+    /**
+     * Construit une clé du cache APCu des colonnes : préfixe applicatif + hôte + utilisateur + base + table, au même format
+     * que la 3.x. L'utilisateur en fait partie car information_schema ne renvoie que les colonnes qu'il peut voir. Chaque
+     * partie est encodée (rawurlencode) : un « | » dans une partie ne peut pas se confondre avec le séparateur.
+     *
+     * @return string
+     */
+    private static function columnCacheKey($prefix, $host, $user, $database, $table) {
+        return self::COLUMN_CACHE_NAMESPACE . '|' . implode('|', array_map('rawurlencode', array((string) $prefix, (string) $host, (string) $user, (string) $database, (string) $table)));
     }
 
     public function update(object $object, $ta_fields='') {
