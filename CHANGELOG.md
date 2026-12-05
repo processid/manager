@@ -5,7 +5,7 @@ Tous les changements notables de ce projet seront documentés dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Versioning Sémantique](https://semver.org/lang/fr/spec/v2.0.0.html).
 
-## [3.3.0] - 2026-12-02
+## [3.3.0] - 2026-12-05
 
 ### 🚀 Ajouté
 
