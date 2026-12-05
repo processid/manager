@@ -249,9 +249,8 @@ abstract class Manager {
 
         $query->bindValue(':tableName', $this->tableName(), \PDO::PARAM_STR);
 
-        $query->execute();
-        if ($query === false) {
-            trigger_error('Erreur dans recordFields():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
+        if ($query->execute() === false) {
+            trigger_error('Erreur dans recordFields():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete,E_USER_ERROR);
             return false;
         }
 
@@ -266,7 +265,7 @@ abstract class Manager {
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['CharMaxLength'] = $results['CHARACTER_MAXIMUM_LENGTH'];                    // La taille max en caractères pour les chaînes
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['CharOctetLength'] = $results['CHARACTER_OCTET_LENGTH'];                    // La taille max en octets pour les chaînes
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Precision'] = $results['NUMERIC_PRECISION'];                               // La précision pour les colonnes numériques
-            self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Precision'] = $results['NUMERIC_SCALE'];                                   // L'échelle pour les colonnes numériques
+            self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['NumericScale'] = $results['NUMERIC_SCALE'];                                // L'échelle pour les colonnes numériques
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Default'] = $results['COLUMN_DEFAULT'];                                    // Valeur par défaut
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Extra'] = $results['EXTRA'];                                               // auto_increment, ...
             self::$_fieldsList[$this->tableName()][$results['COLUMN_NAME']]['Encrypted'] = $this->isEncrypted($results['COLUMN_NAME']);                 // true | false
@@ -352,9 +351,8 @@ abstract class Manager {
             }
         }
 
-        $query->execute();
-        if ($query === false) {
-            $this->setErrorTxt('Erreur dans update():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
+        if ($query->execute() === false) {
+            $this->setErrorTxt('Erreur dans update():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
             return false;
         }
         
@@ -452,9 +450,8 @@ abstract class Manager {
             }
         }
 
-        $query->execute();
-        if ($query === false) {
-            $this->setErrorTxt('Erreur dans add():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
+        if ($query->execute() === false) {
+            $this->setErrorTxt('Erreur dans add():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
             return false;
         }
         
@@ -509,9 +506,8 @@ abstract class Manager {
                 trigger_error(implode(' - ', $this->db->pdo()->errorInfo()) . ' - Error during bindValue() of ' . $requete . ' - :id=' . $ID,E_USER_ERROR);
             }
             
-            $query->execute();
-            if ($query === false) {
-                $this->setErrorTxt('Erreur dans get():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - :id=' . $ID);
+            if ($query->execute() === false) {
+                $this->setErrorTxt('Erreur dans get():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete . ' - :id=' . $ID);
                 return false;
             }
 
@@ -568,9 +564,8 @@ abstract class Manager {
                     return false;
                 }
 
-                $query->execute();
-                if ($query === false) {
-                    $this->setErrorTxt('Erreur dans getList():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete);
+                if ($query->execute() === false) {
+                    $this->setErrorTxt('Erreur dans getList():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
                     return false;
                 }
 
@@ -609,9 +604,8 @@ abstract class Manager {
             }
             $query->bindValue(':'.$this->tableIdField(), $ID, \PDO::PARAM_INT);
 
-            $query->execute();
-            if ($query === false) {
-                $this->setErrorTxt('Erreur dans delete():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $requete . ' - ID:'.$ID);
+            if ($query->execute() === false) {
+                $this->setErrorTxt('Erreur dans delete():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete . ' - ID:'.$ID);
                 return false;
             }
         } else {
@@ -630,10 +624,10 @@ abstract class Manager {
 
         // Tableau de la structure des tables
         $this->_ta_request_tables = $this->fieldsList();
-        if (!isset($ta_tables[$this->tableName()]) || !is_array($ta_tables[$this->tableName()])) {
+        if (!isset(self::$_fieldsList[$this->tableName()]) || !is_array(self::$_fieldsList[$this->tableName()])) {
             $this->recordFields();
-            $ta_tables = $this->fieldsList();
         }
+        $ta_tables = $this->fieldsList();
 
         $flag_count = false;
         if (isset($arg['special'])) {
@@ -1016,9 +1010,8 @@ abstract class Manager {
             $this->bind_query($query, ':bind' . $key, $type, $infos_bind['value']);
         }
         
-        $query->execute();
-        if ($query === false) {
-            $this->setErrorTxt('Erreur dans search():execute() - ' . implode(' - ', $this->db->pdo()->errorInfo()) . ' - ' . $request);
+        if ($query->execute() === false) {
+            $this->setErrorTxt('Erreur dans search():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $request);
             return false;
         }
 
@@ -1061,7 +1054,11 @@ abstract class Manager {
         // On boucle sur tous les enregistrements pour chiffrer la colonne
         $requete = 'SELECT ' . $this->tableIdField() . ', ' . $list_fields[$this->tableName()][$field]['Field'] . ' FROM ' . $this->tableName() . ' ORDER BY ' . $this->tableIdField();
         $query2 = $this->db->pdo()->prepare($requete);
-        $query2->execute();
+        if ($query2->execute() === false) {
+            $this->setErrorTxt('Erreur dans encrypt_column():execute() - ' . implode(' - ', $query2->errorInfo()) . ' - ' . $requete);
+            print_r($query2->errorInfo());
+            return;
+        }
 
         $requete = 'UPDATE ' . $this->tableName() . ' SET ';
         $requete .= ' ' . $list_fields[$this->tableName()][$field]['Field'] . '=:value';
@@ -1078,9 +1075,9 @@ abstract class Manager {
 
             $query->bindValue(':'.$this->tableIdField(), (int) $results[$this->tableIdField()], \PDO::PARAM_INT);
 
-            $query->execute();
-            if (!$query) {
-                print_r($this->db->pdo()->errorInfo());
+            if ($query->execute() === false) {
+                $this->setErrorTxt('Erreur dans encrypt_column():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
+                print_r($query->errorInfo());
             }
         }
     }
@@ -1100,7 +1097,11 @@ abstract class Manager {
         // On boucle sur tous les enregistrements pour déchiffrer la colonne
         $requete = 'SELECT ' . $this->tableIdField() . ', ' . $list_fields[$this->tableName()][$field]['Field'] . ' FROM ' . $this->tableName() . ' ORDER BY ' . $this->tableIdField();
         $query2 = $this->db->pdo()->prepare($requete);
-        $query2->execute();
+        if ($query2->execute() === false) {
+            $this->setErrorTxt('Erreur dans decrypt_column():execute() - ' . implode(' - ', $query2->errorInfo()) . ' - ' . $requete);
+            print_r($query2->errorInfo());
+            return;
+        }
 
         $requete = 'UPDATE ' . $this->tableName() . ' SET ';
         $requete .= ' ' . $list_fields[$this->tableName()][$field]['Field'] . '=:value';
@@ -1113,9 +1114,9 @@ abstract class Manager {
 
             $query->bindValue(':'.$this->tableIdField(), (int) $results[$this->tableIdField()], \PDO::PARAM_INT);
 
-            $query->execute();
-            if (!$query) {
-                print_r($this->db->pdo()->errorInfo());
+            if ($query->execute() === false) {
+                $this->setErrorTxt('Erreur dans decrypt_column():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
+                print_r($query->errorInfo());
             }
         }
     }
@@ -1129,10 +1130,20 @@ abstract class Manager {
                     $field = $key . '_tri';
 
                     trigger_error('Creation du champ de tri ' . $field . ' sur la table ' . $this->tableName(),E_USER_NOTICE);
-                    $query = $this->db->pdo()->prepare('ALTER TABLE ' . $this->tableName() . ' ADD ' . $field . ' BIGINT DEFAULT 0');
-                    $query->execute();
-                    $query = $this->db->pdo()->prepare('CREATE INDEX `IDX_' . $key . '_tri` ON `' . $this->tableName() . '` (`' . $key . '_tri`);');
-                    $query->execute();
+                    $requete = 'ALTER TABLE ' . $this->tableName() . ' ADD ' . $field . ' BIGINT DEFAULT 0';
+                    $query = $this->db->pdo()->prepare($requete);
+                    if ($query->execute() === false) {
+                        // Colonne non créée : l'index ne peut pas l'être non plus
+                        $this->setErrorTxt('Erreur dans create_encrypted_fields_sortable():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
+                        print_r($query->errorInfo());
+                        continue;
+                    }
+                    $requete = 'CREATE INDEX `IDX_' . $key . '_tri` ON `' . $this->tableName() . '` (`' . $key . '_tri`);';
+                    $query = $this->db->pdo()->prepare($requete);
+                    if ($query->execute() === false) {
+                        $this->setErrorTxt('Erreur dans create_encrypted_fields_sortable():execute() - ' . implode(' - ', $query->errorInfo()) . ' - ' . $requete);
+                        print_r($query->errorInfo());
+                    }
                 }
             }
         }
