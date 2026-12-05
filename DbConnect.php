@@ -58,6 +58,11 @@
 
         function type() { return $this->_type; }
 
+        // Configuration de la connexion, en lecture (null si elle n'a pas été fournie) : clé du cache APCu des colonnes du Manager
+        function host() { return $this->_host; }
+        function database() { return $this->_database; }
+        function user() { return $this->_user; }
+
         function setType($type) {
             if ($type == 'mysql') {
                 $this->_type = $type;
